@@ -196,12 +196,18 @@ static esp_err_t dev_tree_node_new(ext_hub_handle_t parent, uint8_t port_num, us
 
     // Get root port handle of the new device
     hcd_port_handle_t root_port_hdl = NULL;
+    uint8_t tt_hub_addr = 0;
+    uint8_t tt_port_num = 0;
     if (parent == NULL) {
         assert(port_num < HCD_NUM_PORTS);
         root_port_hdl = p_hub_driver_obj->root_hub_ports[port_num].constant.hdl;
     } else {
 #ifdef ENABLE_USB_HUBS
         root_port_hdl = ext_hub_get_root_port(parent);
+        ret = ext_hub_get_port_tt(parent, port_num, speed, &tt_hub_addr, &tt_port_num);
+        if (ret != ESP_OK) {
+            return ret;
+        }
 #else
         abort(); // External hub support is not enabled. parent must be NULL for root port devices
 #endif // ENABLE_USB_HUBS
@@ -235,6 +241,8 @@ static esp_err_t dev_tree_node_new(ext_hub_handle_t parent, uint8_t port_num, us
         // TODO: IDF-10023 Move parent-child tree management responsibility to Hub Driver
         .parent_dev_hdl = NULL,
         .parent_port_num = port_num,
+        .tt_hub_addr = tt_hub_addr,
+        .tt_port_num = tt_port_num,
     };
 
     ret = usbh_devs_add(&params);
@@ -403,6 +411,7 @@ static void ext_port_event_callback(ext_port_hdl_t port_hdl, ext_port_event_t ev
             goto new_ds_dev_err;
         }
 
+#if !CONFIG_USB_HOST_DWC_SPLIT_TRANSACTIONS
         usb_speed_t parent_speed;
         ESP_ERROR_CHECK(ext_hub_get_speed(ext_hub_hdl, &parent_speed));
         if (parent_speed == USB_SPEED_HIGH) {
@@ -414,6 +423,7 @@ static void ext_port_event_callback(ext_port_hdl_t port_hdl, ext_port_event_t ev
                 goto new_ds_dev_err;
             }
         }
+#endif // !CONFIG_USB_HOST_DWC_SPLIT_TRANSACTIONS
 
         if (dev_tree_node_new(ext_hub_hdl, port_num, port_speed) != ESP_OK) {
             ESP_LOGE(HUB_DRIVER_TAG, "Failed to add new downstream device");
@@ -442,6 +452,16 @@ new_ds_dev_err:
 static void root_port_handle_events(root_hub_port_t *root_hub_port)
 {
     hcd_port_handle_t root_port_hdl = root_hub_port->constant.hdl;
+#ifdef ENABLE_USB_HUBS
+    // Clear_TT_Buffer requests the port owes translators, after failed bulk or control split transactions
+    hcd_tt_clear_t tt_clear;
+    while (hcd_port_get_tt_clear(root_port_hdl, &tt_clear)) {
+        esp_err_t ret = ext_hub_clear_tt_buffer(tt_clear.hub_addr, tt_clear.value);
+        if (ret != ESP_OK) {
+            ESP_LOGD(HUB_DRIVER_TAG, "Clear_TT_Buffer for hub %d not sent: %s", tt_clear.hub_addr, esp_err_to_name(ret));
+        }
+    }
+#endif // ENABLE_USB_HUBS
     hcd_port_event_t port_event = hcd_port_handle_event(root_port_hdl);
     switch (port_event) {
     case HCD_PORT_EVENT_NONE:

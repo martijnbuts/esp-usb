@@ -164,6 +164,8 @@ typedef struct {
     hcd_port_handle_t root_port_hdl;        /**< Handle of the port that the device is connected to */
     usb_device_handle_t parent_dev_hdl;     /**< Parent's device handle */
     uint8_t parent_port_num;                /**< Parent's port number */
+    uint8_t tt_hub_addr;                    /**< Address of the high-speed hub whose transaction translator serves this full- or low-speed device, 0 if none */
+    uint8_t tt_port_num;                    /**< That hub's port the device is behind (1-based), 0 if none */
 } usbh_dev_params_t;
 
 // ---------------------- USBH Processing Functions ----------------------------
@@ -444,6 +446,19 @@ esp_err_t usbh_dev_get_info(usb_device_handle_t dev_hdl, usb_device_info_t *dev_
  *    - ESP_ERR_INVALID_ARG: Invalid argument
  */
 esp_err_t usbh_dev_get_root_port_hdl(usb_device_handle_t dev_hdl, hcd_port_handle_t *root_port_hdl);
+
+/**
+ * @brief Get the transaction translator a full- or low-speed device is reached through
+ *
+ * @param[in] dev_hdl Device handle
+ * @param[out] tt_hub_addr Address of the high-speed hub whose transaction translator serves the device, 0 if none
+ * @param[out] tt_port_num That hub's port the device is behind, 0 if none
+ *
+ * @return
+ *    - ESP_OK: Transaction translator obtained successfully
+ *    - ESP_ERR_INVALID_ARG: Invalid argument
+ */
+esp_err_t usbh_dev_get_tt(usb_device_handle_t dev_hdl, uint8_t *tt_hub_addr, uint8_t *tt_port_num);
 
 /**
  * @brief Get a device's device descriptor

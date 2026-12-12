@@ -63,7 +63,8 @@ struct ext_port_s {
             uint32_t has_enum_device: 1;    /**< Port has an enumerated device */
             uint32_t waiting_recycle: 1;    /**< Port is waiting to be recycled */
             uint32_t waiting_free: 1;       /**< Port is waiting to be freed */
-            uint32_t reserved25: 25;        /**< Reserved */
+            uint32_t req_in_flight: 1;      /**< Port has a request on its parent's control pipe that hasn't completed */
+            uint32_t reserved24: 24;        /**< Reserved */
         };
         uint32_t val;                       /**< Ports' flags value */
     } flags;                                /**< Ports' flags */
@@ -229,6 +230,14 @@ static inline bool port_has_finished_reset(ext_port_t *ext_port)
  */
 static esp_err_t port_request_status(ext_port_t *ext_port)
 {
+    if (ext_port->flags.req_in_flight) {
+        // The parent hub has one control transfer for all its ports, and this
+        // port's last request on it hasn't completed. Re-read the status once
+        // it has: whatever this request was for still shows there.
+        ESP_LOGD(EXT_PORT_TAG, "Port%d request while another is in flight", ext_port->constant.port_num);
+        ext_port->flags.status_outdated = 1;
+        return ESP_ERR_INVALID_STATE;
+    }
     ext_port_parent_request_data_t data = {
         .type = EXT_PORT_PARENT_REQ_CONTROL,
         .control = {
@@ -242,6 +251,7 @@ static esp_err_t port_request_status(ext_port_t *ext_port)
     if (ret != ESP_OK) {
         return ret;
     }
+    ext_port->flags.req_in_flight = 1;
     // Port is requesting status, lock the status
     ext_port->flags.status_lock = 1;
     return ESP_OK;
@@ -263,6 +273,14 @@ static esp_err_t port_request_status(ext_port_t *ext_port)
  */
 static esp_err_t port_set_feature(ext_port_t *ext_port, const usb_hub_port_feature_t feature)
 {
+    if (ext_port->flags.req_in_flight) {
+        // The parent hub has one control transfer for all its ports, and this
+        // port's last request on it hasn't completed. Re-read the status once
+        // it has: whatever this request was for still shows there.
+        ESP_LOGD(EXT_PORT_TAG, "Port%d request while another is in flight", ext_port->constant.port_num);
+        ext_port->flags.status_outdated = 1;
+        return ESP_ERR_INVALID_STATE;
+    }
     ext_port_parent_request_data_t data = {
         .type = EXT_PORT_PARENT_REQ_CONTROL,
         .control = {
@@ -277,16 +295,13 @@ static esp_err_t port_set_feature(ext_port_t *ext_port, const usb_hub_port_featu
     if (ret != ESP_OK) {
         return ret;
     }
+    ext_port->flags.req_in_flight = 1;
     // Every set feature requires status update
     ext_port->flags.status_outdated = 1;
     switch (feature) {
     case USB_FEATURE_PORT_POWER:
         // PowerOn to PowerGood delay for port
         vTaskDelay(pdMS_TO_TICKS(ext_port->constant.power_on_delay_ms));
-        break;
-    case USB_FEATURE_PORT_RESET:
-        // Port has reset, give the port some time to recover
-        vTaskDelay(pdMS_TO_TICKS(EXT_PORT_RESET_RECOVERY_DELAY_MS));
         break;
     default:
         break;
@@ -310,6 +325,14 @@ static esp_err_t port_set_feature(ext_port_t *ext_port, const usb_hub_port_featu
  */
 static esp_err_t port_clear_feature(ext_port_t *ext_port, const usb_hub_port_feature_t feature)
 {
+    if (ext_port->flags.req_in_flight) {
+        // The parent hub has one control transfer for all its ports, and this
+        // port's last request on it hasn't completed. Re-read the status once
+        // it has: whatever this request was for still shows there.
+        ESP_LOGD(EXT_PORT_TAG, "Port%d request while another is in flight", ext_port->constant.port_num);
+        ext_port->flags.status_outdated = 1;
+        return ESP_ERR_INVALID_STATE;
+    }
     ext_port_parent_request_data_t data = {
         .type = EXT_PORT_PARENT_REQ_CONTROL,
         .control = {
@@ -324,6 +347,7 @@ static esp_err_t port_clear_feature(ext_port_t *ext_port, const usb_hub_port_fea
     if (ret != ESP_OK) {
         return ret;
     }
+    ext_port->flags.req_in_flight = 1;
     // Every clearing feature requires status update
     ext_port->flags.status_outdated = 1;
     return ret;
@@ -604,6 +628,9 @@ static bool handle_port_changes(ext_port_t *ext_port)
         need_processing = true;
     } else if (port_has_finished_reset(ext_port)) {
         if (port_has_connection(ext_port)) {
+            // The hub has stopped driving reset: give the device its reset recovery time (USB 2.0 7.1.7.3)
+            // before it is addressed
+            vTaskDelay(pdMS_TO_TICKS(EXT_PORT_RESET_RECOVERY_DELAY_MS));
             ext_port->state = USB_PORT_STATE_ENABLED;
         }
         port_clear_feature(ext_port, USB_FEATURE_C_PORT_RESET);
@@ -1101,6 +1128,8 @@ static esp_err_t port_gone(void *port_hdl)
 
     ext_port->flags.is_gone = 1;
     ext_port->flags.waiting_free = 1;
+    // The parent is gone: a request still in flight will never complete
+    ext_port->flags.req_in_flight = 0;
 
     switch (ext_port->state) {
     case USB_PORT_STATE_ENABLED:
@@ -1177,6 +1206,8 @@ static esp_err_t port_set_status(void *port_hdl, const usb_port_status_t *port_s
     // Update status
     ext_port->status.wPortChange.val = port_status->wPortChange.val;
     ext_port->status.wPortStatus.val = port_status->wPortStatus.val;
+    // The status request has completed
+    ext_port->flags.req_in_flight = 0;
     // Status valid
     ext_port->flags.status_outdated = 0;
     // Remove status lock
@@ -1203,6 +1234,8 @@ static esp_err_t port_req_process(void *port_hdl)
     EXT_PORT_CHECK(port_hdl != NULL, ESP_ERR_INVALID_ARG);
     ext_port_t *ext_port = (ext_port_t *)port_hdl;
 
+    // The feature request has completed
+    ext_port->flags.req_in_flight = 0;
     if (ext_port->flags.status_outdated) {
         port_set_actions(ext_port, PORT_ACTION_GET_STATUS);
     } else {
@@ -1286,21 +1319,38 @@ esp_err_t ext_port_process(void)
         return ESP_OK;
     }
 
+    if (ext_port->flags.req_in_flight) {
+        // The port's request on its parent hasn't completed. Its completion
+        // queues the port again, and the actions wait until then: a recycle
+        // or a disable handled now would act on a status the request is
+        // about to change, and send a second request on the parent's one
+        // control transfer while the first is still in flight.
+        return ESP_OK;
+    }
+
     uint32_t action_flags = ext_port->action_flags;
     ext_port->action_flags = 0;
 
-    while (action_flags) {
+    while (action_flags && !ext_port->flags.req_in_flight) {
         // Keep processing until all port's action have been handled
         ESP_LOGD(EXT_PORT_TAG, "Port%d actions 0x%"PRIx32"", ext_port->constant.port_num, action_flags);
 
+        // Each step can send a request to the parent; once one is in flight,
+        // the rest wait for its completion.
         if (action_flags & PORT_ACTION_HANDLE) {
+            action_flags &= ~PORT_ACTION_HANDLE;
             handle_port(ext_port);
         }
-        if (action_flags & PORT_ACTION_DISABLE) {
+        if ((action_flags & PORT_ACTION_DISABLE) && !ext_port->flags.req_in_flight) {
+            action_flags &= ~PORT_ACTION_DISABLE;
             handle_disable(ext_port);
         }
-        if (action_flags & PORT_ACTION_RECYCLE) {
+        if ((action_flags & PORT_ACTION_RECYCLE) && !ext_port->flags.req_in_flight) {
+            action_flags &= ~PORT_ACTION_RECYCLE;
             handle_recycle(ext_port);
+        }
+        if (ext_port->flags.req_in_flight) {
+            break;
         }
 
         /*
@@ -1325,10 +1375,13 @@ esp_err_t ext_port_process(void)
             }
             port_set_feature(ext_port, USB_FEATURE_PORT_RESET);
         }
+        action_flags &= ~(PORT_ACTION_GET_STATUS | PORT_ACTION_RESET);
 
-        action_flags = ext_port->action_flags;
+        action_flags |= ext_port->action_flags;
         ext_port->action_flags = 0;
     }
+    // Keep what waits for the request in flight, with anything queued meanwhile
+    ext_port->action_flags |= action_flags;
 
     return ESP_OK;
 }

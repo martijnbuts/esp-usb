@@ -107,6 +107,44 @@ esp_err_t ext_hub_get_speed(ext_hub_handle_t ext_hub_hdl, usb_speed_t *speed);
 hcd_port_handle_t ext_hub_get_root_port(ext_hub_handle_t ext_hub_hdl);
 
 /**
+ * @brief Send a Clear_TT_Buffer request to a high-speed hub's transaction translator
+ *
+ * Clears the translator's buffer that a failed bulk or control split transaction may have left busy (USB 2.0,
+ * 11.24.2.3). The request is sent on the hub's control pipe on its own transfer, after any sent before it; a control
+ * endpoint's buffer is cleared for both directions.
+ *
+ * @note Called from the USB Host Library's task, like the rest of the External Hub Driver's processing
+ *
+ * @param[in] hub_addr Address of the hub
+ * @param[in] value wValue: the endpoint's number (bits 3..0), device address (10..4), type (12..11) and direction (15)
+ *
+ * @return
+ *    - ESP_ERR_NOT_FOUND if no configured hub has that address
+ *    - ESP_ERR_NO_MEM if the transfer could not be allocated
+ *    - ESP_OK if the request was queued
+ */
+esp_err_t ext_hub_clear_tt_buffer(uint8_t hub_addr, uint16_t value);
+
+/**
+ * @brief Get the transaction translator that serves a device on one of an External Hub's ports
+ *
+ * A full- or low-speed device on a high-speed hub is reached through that hub's transaction translator. A device on
+ * a full-speed hub that is itself behind a high-speed hub shares the translator that serves the full-speed hub.
+ *
+ * @param[in] ext_hub_hdl External Hub device handle
+ * @param[in] port_num Port number (1-based)
+ * @param[in] port_speed Speed of the device on that port
+ * @param[out] tt_hub_addr Address of the high-speed hub whose transaction translator serves the device, 0 if none
+ * @param[out] tt_port_num That hub's port, 0 if none
+ *
+ * @return
+ *    - ESP_ERR_INVALID_ARG if a pointer is NULL
+ *    - ESP_ERR_NOT_FOUND if the hub is not found
+ *    - ESP_OK if the translator was obtained
+ */
+esp_err_t ext_hub_get_port_tt(ext_hub_handle_t ext_hub_hdl, uint8_t port_num, usb_speed_t port_speed, uint8_t *tt_hub_addr, uint8_t *tt_port_num);
+
+/**
  * @brief Add new device
  *
  * After attaching new device:

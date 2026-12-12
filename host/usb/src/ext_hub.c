@@ -84,7 +84,10 @@ typedef enum {
     DEV_ACTION_ERROR                    = (1 << 6),  /**< Device encounters an error */
     DEV_ACTION_RELEASE                  = (1 << 7),  /**< Device should be released */
     DEV_ACTION_FREE                     = (1 << 8),  /**< Device should be freed */
+    DEV_ACTION_TT_CLEAR                 = (1 << 9),  /**< Device's Clear_TT_Buffer request completed */
 } dev_action_t;
+
+#define EXT_HUB_TT_CLEARS_MAX           8   /**< Clear_TT_Buffer requests a hub holds while one is on its way */
 
 typedef struct ext_hub_s ext_hub_dev_t;
 
@@ -119,6 +122,9 @@ struct ext_hub_s {
         ext_hub_stage_t stage;                      /**< Device's stage */
         uint8_t maxchild;                           /**< Amount of allocated ports. Could be 0 for some Hubs. Is increased when new port is added and decreased when port has been freed. */
         ext_hub_state_t state;                      /**< Device's state */
+        uint16_t tt_values[EXT_HUB_TT_CLEARS_MAX];  /**< Clear_TT_Buffer requests waiting to be sent (wValue each) */
+        uint8_t tt_num;                             /**< How many wait */
+        bool tt_busy;                               /**< A Clear_TT_Buffer request is on its way */
     } single_thread;                                /**< Single thread members don't require a critical section, as long as they are never accessed from multiple threads */
 
     struct {
@@ -129,6 +135,8 @@ struct ext_hub_s {
         usb_device_handle_t dev_hdl;                /**< Device's handle */
         urb_t *ctrl_urb;                            /**< Device's Control pipe transfer URB */
         urb_t *in_urb;                              /**< Device's Interrupt pipe URB */
+        urb_t *tt_urb;                              /**< Clear_TT_Buffer requests' URB, allocated at the first. Kept apart from
+                                                         ctrl_urb, which the hub's own requests use, so it can go between them */
         usbh_ep_handle_t ep_in_hdl;                 /**< Device's Interrupt EP handle */
 
         usb_hub_descriptor_t *hub_desc;             /**< Device's Hub descriptor pointer. Could be NULL when not requested */
@@ -249,6 +257,19 @@ static void control_transfer_complete_cb(usb_transfer_t *ctrl_xfer)
 
     EXT_HUB_ENTER_CRITICAL();
     call_proc_req_cb = _device_set_actions(ext_hub_dev, DEV_ACTION_EP0_COMPLETE);
+    EXT_HUB_EXIT_CRITICAL();
+
+    if (call_proc_req_cb) {
+        p_ext_hub_driver->constant.proc_req_cb(false, p_ext_hub_driver->constant.proc_req_cb_arg);
+    }
+}
+
+static void tt_clear_complete_cb(usb_transfer_t *tt_xfer)
+{
+    ext_hub_dev_t *ext_hub_dev = (ext_hub_dev_t *) tt_xfer->context;
+
+    EXT_HUB_ENTER_CRITICAL();
+    bool call_proc_req_cb = _device_set_actions(ext_hub_dev, DEV_ACTION_TT_CLEAR);
     EXT_HUB_EXIT_CRITICAL();
 
     if (call_proc_req_cb) {
@@ -791,7 +812,56 @@ static void device_free(ext_hub_dev_t *ext_hub_dev)
 
     urb_free(ext_hub_dev->constant.ctrl_urb);
     urb_free(ext_hub_dev->constant.in_urb);
+    if (ext_hub_dev->constant.tt_urb != NULL && !ext_hub_dev->single_thread.tt_busy) {
+        urb_free(ext_hub_dev->constant.tt_urb);
+    }
     heap_caps_free(ext_hub_dev);
+}
+
+/**
+ * @brief Send the next waiting Clear_TT_Buffer request, if none is on its way
+ */
+static void tt_clear_send_next(ext_hub_dev_t *ext_hub_dev)
+{
+    if (ext_hub_dev->single_thread.tt_busy || ext_hub_dev->single_thread.tt_num == 0
+            || ext_hub_dev->dynamic.flags.is_gone || ext_hub_dev->dynamic.flags.waiting_release
+            || ext_hub_dev->dynamic.flags.waiting_free) {
+        return;
+    }
+    uint16_t value = ext_hub_dev->single_thread.tt_values[0];
+    ext_hub_dev->single_thread.tt_num--;
+    memmove(&ext_hub_dev->single_thread.tt_values[0], &ext_hub_dev->single_thread.tt_values[1],
+            ext_hub_dev->single_thread.tt_num * sizeof(uint16_t));
+    usb_transfer_t *transfer = &ext_hub_dev->constant.tt_urb->transfer;
+    usb_setup_packet_t *setup = (usb_setup_packet_t *)transfer->data_buffer;
+    setup->bmRequestType = USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_OTHER;
+    setup->bRequest = USB_B_REQUEST_HUB_CLEAR_TT_BUFFER;
+    setup->wValue = value;
+    setup->wIndex = 1;  // A single translator (the hub's default interface setting), named 1
+    setup->wLength = 0;
+    transfer->num_bytes = sizeof(usb_setup_packet_t);
+    ext_hub_dev->single_thread.tt_busy = true;
+    esp_err_t ret = usbh_dev_submit_ctrl_urb(ext_hub_dev->constant.dev_hdl, ext_hub_dev->constant.tt_urb);
+    if (ret != ESP_OK) {
+        ext_hub_dev->single_thread.tt_busy = false;
+        ESP_LOGE(EXT_HUB_TAG, "[%d] Clear_TT_Buffer 0x%04x: failed to submit: %s", ext_hub_dev->constant.dev_addr, value,
+                 esp_err_to_name(ret));
+    }
+}
+
+static void handle_tt_clear(ext_hub_dev_t *ext_hub_dev)
+{
+    usb_transfer_t *transfer = &ext_hub_dev->constant.tt_urb->transfer;
+    const usb_setup_packet_t *setup = (const usb_setup_packet_t *)transfer->data_buffer;
+    ext_hub_dev->single_thread.tt_busy = false;
+    if (transfer->status == USB_TRANSFER_STATUS_COMPLETED) {
+        ESP_LOGI(EXT_HUB_TAG, "[%d] Cleared the translator's buffer for device %d EP %d", ext_hub_dev->constant.dev_addr,
+                 (setup->wValue >> 4) & 0x7F, setup->wValue & 0x0F);
+    } else {
+        ESP_LOGW(EXT_HUB_TAG, "[%d] Clear_TT_Buffer 0x%04x: status %d", ext_hub_dev->constant.dev_addr, setup->wValue,
+                 transfer->status);
+    }
+    tt_clear_send_next(ext_hub_dev);
 }
 
 static bool dev_is_in_list(ext_hub_dev_t *ext_hub_dev)
@@ -1331,6 +1401,72 @@ esp_err_t ext_hub_get_speed(ext_hub_handle_t ext_hub_hdl, usb_speed_t *speed)
     return ESP_OK;
 }
 
+esp_err_t ext_hub_clear_tt_buffer(uint8_t hub_addr, uint16_t value)
+{
+    EXT_HUB_ENTER_CRITICAL();
+    EXT_HUB_CHECK_FROM_CRIT(p_ext_hub_driver != NULL, ESP_ERR_NOT_ALLOWED);
+    ext_hub_dev_t *ext_hub_dev = NULL;
+    ext_hub_dev_t *hub;
+    TAILQ_FOREACH(hub, &p_ext_hub_driver->dynamic.ext_hubs_tailq, dynamic.tailq_entry) {
+        if (hub->constant.dev_addr == hub_addr) {
+            ext_hub_dev = hub;
+        }
+    }
+    TAILQ_FOREACH(hub, &p_ext_hub_driver->dynamic.ext_hubs_pending_tailq, dynamic.tailq_entry) {
+        if (hub->constant.dev_addr == hub_addr) {
+            ext_hub_dev = hub;
+        }
+    }
+    EXT_HUB_EXIT_CRITICAL();
+    EXT_HUB_CHECK(ext_hub_dev != NULL, ESP_ERR_NOT_FOUND);
+    EXT_HUB_CHECK(ext_hub_dev->single_thread.state == EXT_HUB_STATE_CONFIGURED, ESP_ERR_INVALID_STATE);
+
+    if (ext_hub_dev->constant.tt_urb == NULL) {
+        ext_hub_dev->constant.tt_urb = urb_alloc(sizeof(usb_setup_packet_t), 0);
+        EXT_HUB_CHECK(ext_hub_dev->constant.tt_urb != NULL, ESP_ERR_NO_MEM);
+        // Client is a memory address of the p_ext_hub_driver driver object, as for the hub's other transfers
+        ext_hub_dev->constant.tt_urb->usb_host_client = (void *) p_ext_hub_driver;
+        ext_hub_dev->constant.tt_urb->transfer.callback = tt_clear_complete_cb;
+        ext_hub_dev->constant.tt_urb->transfer.context = (void *)ext_hub_dev;
+        ext_hub_dev->constant.tt_urb->transfer.timeout_ms = 1000;
+    }
+    // A control endpoint's translator buffer is cleared for both directions (as Linux does)
+    const bool ctrl = ((value >> 11) & 3) == 0;
+    for (int dir = 0; dir < (ctrl ? 2 : 1); dir++) {
+        uint16_t v = dir ? (value ^ 0x8000) : value;
+        bool waiting = false;
+        for (int i = 0; i < ext_hub_dev->single_thread.tt_num; i++) {
+            waiting |= ext_hub_dev->single_thread.tt_values[i] == v;
+        }
+        if (!waiting && ext_hub_dev->single_thread.tt_num < EXT_HUB_TT_CLEARS_MAX) {
+            ext_hub_dev->single_thread.tt_values[ext_hub_dev->single_thread.tt_num++] = v;
+        }
+    }
+    tt_clear_send_next(ext_hub_dev);
+    return ESP_OK;
+}
+
+esp_err_t ext_hub_get_port_tt(ext_hub_handle_t ext_hub_hdl, uint8_t port_num, usb_speed_t port_speed, uint8_t *tt_hub_addr, uint8_t *tt_port_num)
+{
+    EXT_HUB_CHECK(ext_hub_hdl != NULL && tt_hub_addr != NULL && tt_port_num != NULL, ESP_ERR_INVALID_ARG);
+    EXT_HUB_CHECK(dev_is_in_list(ext_hub_hdl), ESP_ERR_NOT_FOUND);
+    ext_hub_dev_t *ext_hub_dev = (ext_hub_dev_t *)ext_hub_hdl;
+    usb_device_info_t dev_info;
+    ESP_ERROR_CHECK(usbh_dev_get_info(ext_hub_dev->constant.dev_hdl, &dev_info));
+    *tt_hub_addr = 0;
+    *tt_port_num = 0;
+    if (dev_info.speed == USB_SPEED_HIGH) {
+        // A high-speed hub translates for the full- and low-speed devices on its own ports
+        if (port_speed != USB_SPEED_HIGH) {
+            *tt_hub_addr = ext_hub_dev->constant.dev_addr;
+            *tt_port_num = port_num;
+        }
+        return ESP_OK;
+    }
+    // A full-speed hub behind a high-speed one: its devices share the translator that serves the hub
+    return usbh_dev_get_tt(ext_hub_dev->constant.dev_hdl, tt_hub_addr, tt_port_num);
+}
+
 hcd_port_handle_t ext_hub_get_root_port(ext_hub_handle_t ext_hub_hdl)
 {
     EXT_HUB_CHECK(ext_hub_hdl != NULL, NULL);
@@ -1539,6 +1675,9 @@ esp_err_t ext_hub_process(void)
         if (action_flags & DEV_ACTION_EP1_CLEAR) {
             handle_ep1_clear(ext_hub_dev);
         }
+        if (action_flags & DEV_ACTION_TT_CLEAR) {
+            handle_tt_clear(ext_hub_dev);
+        }
         if (action_flags & DEV_ACTION_ERROR) {
             handle_error(ext_hub_dev);
         }
@@ -1716,6 +1855,14 @@ static esp_err_t ext_hub_control_request(ext_hub_dev_t *ext_hub_dev, uint8_t por
 {
     esp_err_t ret;
     usb_transfer_t *transfer = &ext_hub_dev->constant.ctrl_urb->transfer;
+    if (ext_hub_dev->single_thread.stage != EXT_HUB_STAGE_IDLE) {
+        // The hub's one control transfer is in use: submitting it again would
+        // overwrite the request in flight and the stage its completion is
+        // handled by.
+        ESP_LOGE(EXT_HUB_TAG, "Request %X, port %d, feature %d: control transfer busy (stage %s)",
+                 request, port1, feature, ext_hub_stage_strings[ext_hub_dev->single_thread.stage]);
+        return ESP_ERR_INVALID_STATE;
+    }
     switch (request) {
     case USB_B_REQUEST_HUB_GET_PORT_STATUS:
         USB_SETUP_PACKET_INIT_GET_PORT_STATUS((usb_setup_packet_t *)transfer->data_buffer, port1);

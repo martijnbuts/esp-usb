@@ -197,7 +197,18 @@ typedef struct {
     const usb_ep_desc_t *ep_desc;           /**< Pointer to endpoint descriptor of the pipe */
     usb_speed_t dev_speed;                  /**< Speed of the device */
     uint8_t dev_addr;                       /**< Device address of the pipe */
+    uint8_t tt_hub_addr;                    /**< Address of the high-speed hub whose transaction translator serves a full- or low-speed device, 0 if none */
+    uint8_t tt_port_num;                    /**< That hub's port the device is behind (1-based), 0 if none */
 } hcd_pipe_config_t;
+
+/**
+ * @brief A Clear_TT_Buffer request a transaction translator is owed (USB 2.0, 11.24.2.3)
+ */
+typedef struct {
+    uint8_t hub_addr;       /**< Address of the high-speed hub whose translator it is */
+    uint8_t tt_port;        /**< The hub's port the failed transfer's device is behind */
+    uint16_t value;         /**< wValue: the endpoint's number, device address, type and direction */
+} hcd_tt_clear_t;
 
 // ---------------------------------------------------- HCD Port -------------------------------------------------------
 
@@ -282,6 +293,19 @@ hcd_port_state_t hcd_port_get_state(hcd_port_handle_t port_hdl);
  *    - ESP_ERR_INVALID_ARG: Invalid arguments
  */
 esp_err_t hcd_port_get_speed(hcd_port_handle_t port_hdl, usb_speed_t *speed);
+
+/**
+ * @brief Take the next Clear_TT_Buffer request the port owes a transaction translator
+ *
+ * A bulk or control transfer to a device behind a translator that fails with transaction errors can leave its
+ * transaction in the translator's buffer. The port then calls its callback (with HCD_PORT_EVENT_NONE, if it has no
+ * other event), and the hub driver takes each request with this and sends it to the translator's hub.
+ *
+ * @param[in] port_hdl Port handle
+ * @param[out] tt_clear The request
+ * @return true if a request was taken
+ */
+bool hcd_port_get_tt_clear(hcd_port_handle_t port_hdl, hcd_tt_clear_t *tt_clear);
 
 /**
  * @brief Handle a ports event

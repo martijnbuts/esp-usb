@@ -143,6 +143,13 @@ DEFINE_CRIT_SECTION_LOCK_STATIC(hcd_lock);
 #define CACHE_SYNC_DATA_BUFFER_C2M(pipe, urb)
 #endif // CACHED_MEMORY_SYNC
 
+#if CONFIG_USB_HOST_DWC_SPLIT_TRANSACTIONS
+#define HCD_BUFFER_DMA                              1
+#define HCD_TT_CLEARS_MAX                           4   // Clear_TT_Buffer requests a port holds for its hub driver
+#else
+#define HCD_BUFFER_DMA                              0
+#endif
+
 // ------------------------------------------------------ Types --------------------------------------------------------
 
 typedef struct pipe_obj pipe_t;
@@ -192,6 +199,40 @@ typedef struct {
     } status_flags;                         // Status flags for the buffer
 } dma_buffer_block_t;
 
+#if HCD_BUFFER_DMA
+typedef enum {
+    BD_STATE_IDLE,      // Not executing a buffer
+    BD_STATE_RUN,       // The channel is enabled
+    BD_STATE_WAIT,      // Waiting for a (micro)frame to start the channel in
+} bd_state_t;
+
+/**
+ * @brief Buffer DMA mode: where a pipe's channel is in executing its QTD list
+ */
+typedef struct {
+    void *list;                     // QTD list being executed
+    dma_buffer_block_t *buffer;     // Buffer the list belongs to
+    int len;                        // Length of the list
+    int idx;                        // Current QTD
+    int stop_idx;                   // QTD index reported when the buffer is done
+    int hoc_idx;                    // Isochronous: the last QTD of the buffer
+    int interval;                   // Isochronous: QTD spacing
+    uint32_t done;                  // Bytes of the current QTD moved so far
+    uint32_t run_len;               // Bytes the channel was started with
+    uint32_t run_pkts;              // Packets the channel was started with
+    uint8_t errors;                 // Consecutive transaction errors
+    uint8_t nyets;                  // Complete splits answered NYET
+    uint8_t quick_naks;             // Split NAKs still retried in the next microframe rather than the next frame
+    uint16_t at;                    // Isochronous split: the microframe the next run waits for (with at_set)
+    uint16_t uf;                    // Isochronous split: the microframe the current run was started for
+    bd_state_t state;
+    uint8_t csplit: 1;              // The next run is a complete split
+    uint8_t ping: 1;                // The next OUT run starts with PING
+    uint8_t halt_req: 1;            // A halt was requested
+    uint8_t at_set: 1;              // Isochronous split: the next run waits for microframe "at"
+} bdma_t;
+#endif // HCD_BUFFER_DMA
+
 /**
  * @brief Object representing a pipe in the HCD layer
  */
@@ -220,6 +261,18 @@ struct pipe_obj {
     // HAL related
     usb_dwc_hal_chan_t *chan_obj;
     usb_dwc_hal_ep_char_t ep_char;
+    // Split transactions: the transaction translator a full- or low-speed device behind a high-speed hub is reached
+    // through. tt_hub_addr is 0 for a device the root port talks to at its own speed.
+    uint8_t tt_hub_addr;
+    uint8_t tt_port_num;
+    bool tt_ls;                             // Low-speed device behind the translator
+    uint32_t tt_ns;                         // Periodic pipe behind a translator: its full- or low-speed bus time a frame
+    uint8_t tt_ss;                          // Periodic pipe behind a translator: the microframe of its start split
+#if HCD_BUFFER_DMA
+    bdma_t bdma;                            // Buffer DMA mode execution state
+    uint8_t *split_in_buf;                  // Isochronous IN split: where each complete split's part lands
+    size_t split_in_buf_len;
+#endif
     // Port related
     port_t *port;                           // The port to which this pipe is routed through
     TAILQ_ENTRY(pipe_obj) tailq_entry;      // TailQ entry for port's list of pipes
@@ -279,6 +332,14 @@ struct port_obj {
     SemaphoreHandle_t port_mux;
     void *context;
     intr_handle_t isr_hdl;       // Interrupt handle for this root port (USB-OTG peripheral)
+#if HCD_BUFFER_DMA
+    bool bdma;                   // The port runs in Buffer DMA mode (split transactions)
+    uint32_t bdma_wait_mask;     // Channels waiting for a (micro)frame to start in
+    // Clear_TT_Buffer requests owed to translators whose bulk or control split failed (see hcd_port_get_tt_clear())
+    hcd_tt_clear_t tt_clears[HCD_TT_CLEARS_MAX];
+    uint8_t tt_clears_num;
+    bool tt_clears_notify;       // The port's callback is still to be told
+#endif
 };
 
 // With s_port_inited[] we can check if a port has been initialized -> to provide singleton handle for each root port
@@ -909,6 +970,780 @@ static usb_speed_t get_usb_port_speed(usb_dwc_speed_t priv)
     }
 }
 
+// ------------------------------------------ Buffer DMA (split transactions) ------------------------------------------
+
+#if HCD_BUFFER_DMA
+/*
+The DWC_OTG executes split transactions only in Buffer DMA mode: in Scatter/Gather mode a channel programmed for splits
+completes its start split and then never finishes the transaction. With CONFIG_USB_HOST_DWC_SPLIT_TRANSACTIONS, a
+high-speed host port runs in Buffer DMA mode, and this engine executes the same QTD lists the rest of the HCD fills and
+parses: it programs one channel run per QTD (per packet for split transactions), writes each QTD's status back as the
+Scatter/Gather DMA would, and reports the same channel events. Periodic channels are started from the SOF interrupt
+according to the HAL's frame list, since Buffer DMA mode has no periodic scheduler.
+*/
+
+#define BD_HCCHAR_EPDIR         (1U << 15)
+#define BD_HCCHAR_EC_SHIFT      20
+#define BD_HCCHAR_EC_MASK       (3U << 20)
+#define BD_HCCHAR_ODDFRM        (1U << 29)
+#define BD_HCCHAR_CHDIS         (1U << 30)
+#define BD_HCCHAR_CHENA         (1U << 31)
+#define BD_HCSPLT_COMPSPLT      (1U << 16)
+#define BD_HCSPLT_XACTPOS_SHIFT 14
+#define BD_HCSPLT_XACTPOS_MASK  (3U << 14)
+#define BD_XACTPOS_MID          0U  // Split payload positions (HCSPLT.XactPos)
+#define BD_XACTPOS_END          1U
+#define BD_XACTPOS_BEGIN        2U
+#define BD_XACTPOS_ALL          3U
+#define BD_PID_MDATA            3U
+#define BD_HCTSIZ_XFERSIZE_MASK 0x7FFFFU
+#define BD_HCTSIZ_PKTCNT_SHIFT  19
+#define BD_HCTSIZ_PKTCNT_MASK   0x3FFU
+#define BD_HCTSIZ_PID_SHIFT     29
+#define BD_HCTSIZ_PID_MASK      (3U << 29)
+#define BD_HCTSIZ_DOPNG         (1U << 31)
+#define BD_PID_DATA0            0U
+#define BD_PID_DATA2            1U
+#define BD_PID_DATA1            2U
+#define BD_PID_SETUP            3U
+
+#define BD_QTD_SIZE_MASK        0x1FFFFU
+#define BD_QTD_SETUP            (1U << 24)
+#define BD_QTD_IOC              (1U << 25)  // Set on the QTD that halts the channel (USB_DWC_HAL_XFER_DESC_FLAG_HOC)
+#define BD_QTD_STATUS_SHIFT     28
+#define BD_QTD_STATUS_MASK      (3U << 28)
+#define BD_QTD_ACTIVE           (1U << 31)
+
+#define BD_MAX_ERRORS           3   // Consecutive transaction errors before a transfer fails
+#define BD_MAX_CSPLIT_NYETS     6   // Periodic complete splits answered NYET before the (micro)frame is given up
+#define BD_QUICK_NAKS           8   // Bulk and control split NAKs retried a microframe later, after data moved
+#define BD_TT_UFRAME_BYTES      188 // The most a translator takes of an OUT payload in one microframe
+#define BD_ISOC_CSPLIT_FIRST    2   // Microframes from an isochronous IN start split to its first complete split
+#define BD_ISOC_CSPLIT_LAST     7   // The last microframe of the frame an isochronous IN complete split may run in
+
+static inline bool bd_is_periodic(const pipe_t *pipe)
+{
+    return pipe->ep_char.type == USB_DWC_XFER_TYPE_INTR || pipe->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS;
+}
+
+static inline bool bd_is_in(const pipe_t *pipe)
+{
+    return pipe->chan_obj->regs->hcchar_reg.val & BD_HCCHAR_EPDIR;
+}
+
+static inline uint32_t bd_frnum(const port_t *port)
+{
+    return usb_dwc_hal_port_get_cur_frame_num(port->hal) & 0x3FFF;
+}
+
+static inline usb_dwc_ll_dma_qtd_t *bd_qtd(pipe_t *pipe)
+{
+    return &((usb_dwc_ll_dma_qtd_t *)pipe->bdma.list)[pipe->bdma.idx];
+}
+
+static inline void bd_qtd_writeback(pipe_t *pipe, usb_dwc_ll_dma_qtd_t *qtd, uint32_t rem_len, uint32_t status)
+{
+    uint32_t val = qtd->buffer_status_val;
+    val &= ~(BD_QTD_SIZE_MASK | BD_QTD_STATUS_MASK | BD_QTD_ACTIVE);
+    val |= (rem_len & BD_QTD_SIZE_MASK) | (status << BD_QTD_STATUS_SHIFT);
+    qtd->buffer_status_val = val;
+    // The HCD reads the list from memory when it parses the buffer
+    CACHE_SYNC_XFER_DESCRIPTOR_LIST_C2M(pipe->bdma.buffer);
+}
+
+static inline void bd_wait(pipe_t *pipe)
+{
+    port_t *port = pipe->port;
+    pipe->bdma.state = BD_STATE_WAIT;
+    if (port->bdma_wait_mask == 0) {
+        usb_dwc_ll_gintsts_clear_intrs(port->hal->dev, USB_DWC_LL_INTR_CORE_SOF);
+        usb_dwc_ll_gintmsk_en_intrs(port->hal->dev, USB_DWC_LL_INTR_CORE_SOF);
+    }
+    port->bdma_wait_mask |= 1U << pipe->chan_obj->flags.chan_idx;
+}
+
+static inline void bd_unwait(pipe_t *pipe)
+{
+    port_t *port = pipe->port;
+    uint32_t bit = 1U << pipe->chan_obj->flags.chan_idx;
+    if (port->bdma_wait_mask & bit) {
+        port->bdma_wait_mask &= ~bit;
+        if (port->bdma_wait_mask == 0) {
+            usb_dwc_ll_gintmsk_dis_intrs(port->hal->dev, USB_DWC_LL_INTR_CORE_SOF);
+        }
+    }
+}
+
+/**
+ * @brief Start the channel on what is left of the current QTD
+ *
+ * @param odd For a periodic channel, start it in the next odd (rather than even) (micro)frame
+ */
+static void bd_arm(pipe_t *pipe, bool odd)
+{
+    bdma_t *bd = &pipe->bdma;
+    volatile usb_dwc_host_chan_regs_t *regs = pipe->chan_obj->regs;
+    usb_dwc_ll_dma_qtd_t *qtd = bd_qtd(pipe);
+    const uint32_t mps = pipe->ep_char.mps;
+    const bool is_in = bd_is_in(pipe);
+    const bool split = pipe->tt_hub_addr != 0;
+    const uint32_t size = qtd->buffer_status_val & BD_QTD_SIZE_MASK;
+    const uint32_t rem = size - bd->done;
+    uint32_t len;
+    uint32_t pkts;
+    uint32_t xactpos = BD_XACTPOS_ALL;
+    if (split && pipe->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS) {
+        pkts = 1;
+        if (is_in) {
+            // A start split carries no data, and each complete split returns what has arrived so far
+            len = (rem < mps) ? rem : mps;
+        } else {
+            // The translator takes at most 188 bytes of an OUT payload a microframe, so a bigger one goes as a
+            // start split in each of several consecutive microframes: BEGIN, MID..., END
+            len = (rem > BD_TT_UFRAME_BYTES) ? BD_TT_UFRAME_BYTES : rem;
+            if (bd->done == 0) {
+                xactpos = (rem > BD_TT_UFRAME_BYTES) ? BD_XACTPOS_BEGIN : BD_XACTPOS_ALL;
+            } else {
+                xactpos = (rem > BD_TT_UFRAME_BYTES) ? BD_XACTPOS_MID : BD_XACTPOS_END;
+            }
+        }
+    } else if (pipe->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS) {
+        // One (micro)frame's worth: up to three packets on a high-bandwidth high-speed endpoint
+        len = rem;
+        pkts = (len == 0) ? 1 : (len + mps - 1) / mps;
+    } else if (split || pipe->ep_char.type == USB_DWC_XFER_TYPE_INTR) {
+        // A split moves one packet, and an interrupt QTD is one packet in its own (micro)frame
+        len = (rem < mps) ? rem : mps;
+        pkts = 1;
+    } else {
+        len = rem;
+        pkts = (len == 0) ? 1 : (len + mps - 1) / mps;
+        if (pkts > BD_HCTSIZ_PKTCNT_MASK) {
+            pkts = BD_HCTSIZ_PKTCNT_MASK;
+            len = pkts * mps;
+        }
+    }
+    bd->run_len = len;
+    bd->run_pkts = pkts;
+
+    uint32_t pid = regs->hctsiz_reg.val & BD_HCTSIZ_PID_MASK;   // The data toggle the last run left
+    if (qtd->buffer_status_val & BD_QTD_SETUP) {
+        pid = BD_PID_SETUP << BD_HCTSIZ_PID_SHIFT;
+    } else if (pipe->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS) {
+        uint32_t iso_pid = (is_in && pkts == 3) ? BD_PID_DATA2 : (is_in && pkts == 2) ? BD_PID_DATA1 : BD_PID_DATA0;
+        pid = iso_pid << BD_HCTSIZ_PID_SHIFT;
+    }
+    uint32_t hctsiz = (len & BD_HCTSIZ_XFERSIZE_MASK) | ((pkts & BD_HCTSIZ_PKTCNT_MASK) << BD_HCTSIZ_PKTCNT_SHIFT) | pid;
+    if (bd->ping && !is_in && !split) {
+        hctsiz |= BD_HCTSIZ_DOPNG;
+    }
+    regs->hctsiz_reg.val = hctsiz;
+    if (pipe->split_in_buf != NULL) {
+        // The parts of a packet come in sizes of the translator's choosing, so one may start at an address the DMA
+        // can't write to: each lands at the start of a buffer of its own, and is copied on from there
+        regs->hcdma_reg.val = (uint32_t)pipe->split_in_buf;
+    } else {
+        regs->hcdma_reg.val = (uint32_t)(qtd->buffer + bd->done);
+    }
+    if (split) {
+        uint32_t hcsplt = regs->hcsplt_reg.val & ~(BD_HCSPLT_COMPSPLT | BD_HCSPLT_XACTPOS_MASK);
+        hcsplt |= xactpos << BD_HCSPLT_XACTPOS_SHIFT;
+        if (bd->csplit) {
+            hcsplt |= BD_HCSPLT_COMPSPLT;
+        }
+        regs->hcsplt_reg.val = hcsplt;
+    }
+    uint32_t ec = (pipe->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS) ? pkts : 1;
+    uint32_t hcchar = regs->hcchar_reg.val & ~(BD_HCCHAR_CHDIS | BD_HCCHAR_CHENA | BD_HCCHAR_ODDFRM | BD_HCCHAR_EC_MASK);
+    hcchar |= ec << BD_HCCHAR_EC_SHIFT;
+    if (bd_is_periodic(pipe) && odd) {
+        hcchar |= BD_HCCHAR_ODDFRM;
+    }
+    regs->hcchar_reg.val = hcchar | BD_HCCHAR_CHENA;
+    bd_unwait(pipe);
+    bd->at_set = 0;
+    bd->state = BD_STATE_RUN;
+}
+
+/**
+ * @brief Isochronous split: wait for a given microframe to run in
+ */
+static inline void bd_wait_for(pipe_t *pipe, uint32_t uframe)
+{
+    pipe->bdma.at = uframe & 0x3FFF;
+    pipe->bdma.at_set = 1;
+    bd_wait(pipe);
+}
+
+/**
+ * @brief Isochronous split: start the channel for a microframe, which is the next one or the current one
+ */
+static inline void bd_arm_uf(pipe_t *pipe, uint32_t uframe)
+{
+    pipe->bdma.uf = uframe & 0x3FFF;
+    bd_arm(pipe, uframe & 1);
+}
+
+/**
+ * @brief Isochronous split: run the next part of the packet in a given microframe
+ *
+ * The translator expects each part in its own microframe, so the microframe is counted from the one the last run was
+ * started for, not from when its interrupt is handled: that can come in the microframe after, behind high-speed
+ * traffic. A run due in the current microframe is still started for it, which the channel makes if there is time
+ * left (and reports a frame overrun if not).
+ *
+ * @return false if that microframe has gone by
+ */
+static bool bd_isoc_split_run(pipe_t *pipe, uint32_t uframe)
+{
+    uframe &= 0x3FFF;
+    const uint32_t ahead = (uframe - bd_frnum(pipe->port)) & 0x3FFF;
+    if (ahead >= 8) {
+        return false;
+    }
+    if (ahead >= 2) {
+        bd_wait_for(pipe, uframe);
+    } else {
+        bd_arm_uf(pipe, uframe);
+    }
+    return true;
+}
+
+/**
+ * @brief Start a periodic channel for the next (micro)frame
+ */
+static inline void bd_arm_next(pipe_t *pipe)
+{
+    bd_arm(pipe, (bd_frnum(pipe->port) + 1) & 1);
+}
+
+/**
+ * @brief Start the channel again on the current QTD: at once, or for a periodic channel or a throttled retry, from the
+ * SOF interrupt
+ */
+static inline void bd_retry(pipe_t *pipe, bool now)
+{
+    if (now) {
+        if (bd_is_periodic(pipe)) {
+            bd_arm_next(pipe);
+        } else {
+            bd_arm(pipe, false);
+        }
+    } else {
+        bd_wait(pipe);
+    }
+}
+
+static usb_dwc_hal_chan_event_t bd_end(pipe_t *pipe, usb_dwc_hal_chan_event_t event, int stop_idx)
+{
+    bdma_t *bd = &pipe->bdma;
+    bd_unwait(pipe);
+    bd->state = BD_STATE_IDLE;
+    bd->halt_req = 0;
+    bd->stop_idx = stop_idx;
+    pipe->chan_obj->flags.active = 0;
+    return event;
+}
+
+/**
+ * @brief A bulk or control split ended in transaction errors: the translator may still hold the transaction in its
+ * buffer, where it would wait for a complete split that never comes. Owe the translator a Clear_TT_Buffer request
+ * (USB 2.0, 11.24.2.3), which the hub driver sends on the translator's hub's control pipe.
+ */
+static void bd_owe_tt_clear(pipe_t *pipe)
+{
+    port_t *port = pipe->port;
+    const usb_dwc_hal_ep_char_t *ep = &pipe->ep_char;
+    const bool is_in = (ep->type == USB_DWC_XFER_TYPE_CTRL) ? false : (ep->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK);
+    const uint16_t ep_type = (ep->type == USB_DWC_XFER_TYPE_CTRL) ? 0 : 2;
+    const uint16_t value = (ep->bEndpointAddress & 0x0F) | ((ep->dev_addr & 0x7F) << 4) | (ep_type << 11)
+                           | (is_in ? (1U << 15) : 0);
+    for (int i = 0; i < port->tt_clears_num; i++) {
+        if (port->tt_clears[i].hub_addr == pipe->tt_hub_addr && port->tt_clears[i].value == value) {
+            return;     // Already owed
+        }
+    }
+    if (port->tt_clears_num >= HCD_TT_CLEARS_MAX) {
+        return;         // The hub driver is behind; the oldest requests will clear what they can
+    }
+    port->tt_clears[port->tt_clears_num++] = (hcd_tt_clear_t) {
+        .hub_addr = pipe->tt_hub_addr,
+        .tt_port = pipe->tt_port_num,
+        .value = value,
+    };
+    port->tt_clears_notify = true;
+}
+
+static inline usb_dwc_hal_chan_event_t bd_error(pipe_t *pipe, usb_dwc_hal_chan_error_t error)
+{
+    if (error == USB_DWC_HAL_CHAN_ERROR_XCS_XACT && pipe->tt_hub_addr != 0 && !bd_is_periodic(pipe)) {
+        bd_owe_tt_clear(pipe);
+    }
+    pipe->chan_obj->error = error;
+    return bd_end(pipe, USB_DWC_HAL_CHAN_EVENT_ERROR, pipe->bdma.idx);
+}
+
+/**
+ * @brief Stop at a halt request. A bulk QTD that has already moved bytes completes short instead, so the bytes reach
+ * the transfer rather than being dropped with it.
+ */
+static usb_dwc_hal_chan_event_t bd_halt_point(pipe_t *pipe)
+{
+    bdma_t *bd = &pipe->bdma;
+    bd->halt_req = 0;
+    if (bd->done > 0 && pipe->ep_char.type == USB_DWC_XFER_TYPE_BULK) {
+        usb_dwc_ll_dma_qtd_t *qtd = bd_qtd(pipe);
+        uint32_t size = qtd->buffer_status_val & BD_QTD_SIZE_MASK;
+        bd_qtd_writeback(pipe, qtd, size - bd->done, USB_DWC_LL_QTD_STATUS_SUCCESS);
+        bd->done = 0;
+        return bd_end(pipe, USB_DWC_HAL_CHAN_EVENT_CPLT, (bd->idx + 1) % bd->len);
+    }
+    return bd_end(pipe, USB_DWC_HAL_CHAN_EVENT_HALT_REQ, bd->idx);
+}
+
+/**
+ * @brief Go on with the transfer, or stop if a halt was requested. A split whose start split the translator took is
+ * finished first: the translator has already answered the device, so its result exists only in the translator.
+ */
+static usb_dwc_hal_chan_event_t bd_go_on(pipe_t *pipe, bool now)
+{
+    if (pipe->bdma.halt_req && !(pipe->tt_hub_addr != 0 && pipe->bdma.csplit)) {
+        return bd_halt_point(pipe);
+    }
+    bd_retry(pipe, now);
+    return USB_DWC_HAL_CHAN_EVENT_NONE;
+}
+
+/**
+ * @brief The current QTD has moved all it will move: write its status back, then go on to the next QTD or complete
+ */
+static usb_dwc_hal_chan_event_t bd_qtd_done(pipe_t *pipe, bool short_in)
+{
+    bdma_t *bd = &pipe->bdma;
+    usb_dwc_ll_dma_qtd_t *qtd = bd_qtd(pipe);
+    uint32_t size = qtd->buffer_status_val & BD_QTD_SIZE_MASK;
+    bool halt = (qtd->buffer_status_val & BD_QTD_IOC) || short_in;
+    bd_qtd_writeback(pipe, qtd, size - bd->done, USB_DWC_LL_QTD_STATUS_SUCCESS);
+    if (bd->halt_req && pipe->ep_char.type != USB_DWC_XFER_TYPE_BULK) {
+        // Only a bulk transfer can end early with what it has; anything else is canceled
+        bd->done = 0;
+        return bd_halt_point(pipe);
+    }
+    bd->done = 0;
+    bd->ping = 0;
+    int next = bd->idx + 1;
+    if (halt || next >= bd->len) {
+        // As in Scatter/Gather mode, the reported QTD index is the one after the QTD that halted the channel
+        return bd_end(pipe, USB_DWC_HAL_CHAN_EVENT_CPLT, next % bd->len);
+    }
+    bd->idx = next;
+    return bd_go_on(pipe, !bd_is_periodic(pipe));  // An interrupt QTD waits for its own (micro)frame
+}
+
+/**
+ * @brief Isochronous: the QTD for this (micro)frame is done, or was missed. Go on to the next scheduled one.
+ */
+static usb_dwc_hal_chan_event_t bd_isoc_next(pipe_t *pipe)
+{
+    bdma_t *bd = &pipe->bdma;
+    if (bd->idx == bd->hoc_idx) {
+        return bd_end(pipe, USB_DWC_HAL_CHAN_EVENT_CPLT, bd->idx);
+    }
+    bd->idx = (bd->idx + bd->interval) % bd->len;
+    bd->done = 0;
+    bd->csplit = 0;
+    bd->nyets = 0;
+    bd->at_set = 0;
+    bd_wait(pipe);
+    return USB_DWC_HAL_CHAN_EVENT_NONE;
+}
+
+/**
+ * @brief Isochronous split: the run for the current QTD has ended. Go on with the packet in a later microframe of
+ * this frame, or write its QTD back and go on to the next one.
+ *
+ * An OUT packet goes to the translator in start splits of up to 188 bytes, one per consecutive microframe, with no
+ * handshake. An IN packet is asked for with one start split; the translator runs the full-speed transaction in the
+ * microframe after, and complete splits from two microframes after the start split collect it: NYET while nothing
+ * has arrived yet, MDATA with each part while more is to come, DATA0 with the last part.
+ */
+static usb_dwc_hal_chan_event_t bd_isoc_split(pipe_t *pipe, uint32_t hcint, uint32_t moved)
+{
+    bdma_t *bd = &pipe->bdma;
+    volatile usb_dwc_host_chan_regs_t *regs = pipe->chan_obj->regs;
+    usb_dwc_ll_dma_qtd_t *qtd = bd_qtd(pipe);
+    const uint32_t size = qtd->buffer_status_val & BD_QTD_SIZE_MASK;
+    bool ok = false;
+    if (hcint & (USB_DWC_LL_INTR_CHAN_XACTERR | USB_DWC_LL_INTR_CHAN_BBLEER | USB_DWC_LL_INTR_CHAN_FRMOVRUN
+                 | USB_DWC_LL_INTR_CHAN_DATATGLERR | USB_DWC_LL_INTR_CHAN_STALL | USB_DWC_LL_INTR_CHAN_AHBERR)) {
+        ok = false;
+    } else if (!bd_is_in(pipe)) {
+        if (hcint & (USB_DWC_LL_INTR_CHAN_XFERCOMPL | USB_DWC_LL_INTR_CHAN_ACK)) {
+            bd->done += bd->run_len;
+            if (bd->done < size) {
+                // The next part of the payload, in the very next microframe
+                if (bd_isoc_split_run(pipe, bd->uf + 1)) {
+                    return USB_DWC_HAL_CHAN_EVENT_NONE;
+                }
+            } else {
+                ok = true;
+            }
+        }
+    } else if (!bd->csplit) {
+        if (hcint & (USB_DWC_LL_INTR_CHAN_ACK | USB_DWC_LL_INTR_CHAN_XFERCOMPL)) {
+            bd->csplit = 1;
+            bd->nyets = 0;
+            if (bd_isoc_split_run(pipe, bd->uf + BD_ISOC_CSPLIT_FIRST)) {
+                return USB_DWC_HAL_CHAN_EVENT_NONE;
+            }
+        }
+    } else if (hcint & USB_DWC_LL_INTR_CHAN_XFERCOMPL) {
+        if (moved > size - bd->done) {
+            moved = size - bd->done;
+        }
+        if (moved > 0) {
+#if CACHED_MEMORY_SYNC
+            esp_cache_msync(pipe->split_in_buf, pipe->split_in_buf_len, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+#endif
+            memcpy(qtd->buffer + bd->done, pipe->split_in_buf, moved);
+#if CACHED_MEMORY_SYNC
+            esp_cache_msync(qtd->buffer + bd->done, moved, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+#endif
+        }
+        bd->done += moved;
+        uint32_t pid = (regs->hctsiz_reg.val & BD_HCTSIZ_PID_MASK) >> BD_HCTSIZ_PID_SHIFT;
+        if (pid == BD_PID_MDATA && moved > 0 && bd->done < size && (bd->uf & 7) < BD_ISOC_CSPLIT_LAST) {
+            // More of the packet is on its way
+            if (bd_isoc_split_run(pipe, bd->uf + 1)) {
+                return USB_DWC_HAL_CHAN_EVENT_NONE;
+            }
+        } else {
+            ok = true;
+        }
+    } else if ((hcint & USB_DWC_LL_INTR_CHAN_NYET) && (bd->uf & 7) < BD_ISOC_CSPLIT_LAST) {
+        bd->nyets++;
+        // Nothing yet: ask again in the next microframe
+        if (bd_isoc_split_run(pipe, bd->uf + 1)) {
+            return USB_DWC_HAL_CHAN_EVENT_NONE;
+        }
+    }
+    // A missed or failed packet is reported in its QTD, not retried
+    bd_qtd_writeback(pipe, qtd, ok ? size - bd->done : size, ok ? USB_DWC_LL_QTD_STATUS_SUCCESS : USB_DWC_LL_QTD_STATUS_PKTERR);
+    return bd_isoc_next(pipe);
+}
+
+/**
+ * @brief Isochronous: start the channel if the next (micro)frame is the current QTD's, skipping any QTD whose
+ * (micro)frame has already gone by
+ *
+ * @return USB_DWC_HAL_CHAN_EVENT_CPLT if the last QTD was skipped, else USB_DWC_HAL_CHAN_EVENT_NONE
+ */
+static usb_dwc_hal_chan_event_t bd_isoc_slot(pipe_t *pipe, uint32_t next_slot)
+{
+    next_slot &= XFER_LIST_LEN_ISOC - 1;
+    bdma_t *bd = &pipe->bdma;
+    for (int guard = 0; guard < XFER_LIST_LEN_ISOC; guard++) {
+        uint32_t ahead = ((uint32_t)bd->idx - next_slot) & (XFER_LIST_LEN_ISOC - 1);
+        if (ahead == 0) {
+            if (bd_qtd(pipe)->buffer_status_val & BD_QTD_ACTIVE) {
+                bd_arm(pipe, next_slot & 1);
+                return USB_DWC_HAL_CHAN_EVENT_NONE;
+            }
+        } else if (ahead < XFER_LIST_LEN_ISOC / 2) {
+            return USB_DWC_HAL_CHAN_EVENT_NONE;    // Its (micro)frame is still to come
+        }
+        // Missed: the QTD stays active, which the HCD parses as not executed
+        if (bd->idx == bd->hoc_idx) {
+            return bd_end(pipe, USB_DWC_HAL_CHAN_EVENT_CPLT, bd->idx);
+        }
+        bd->idx = (bd->idx + bd->interval) % bd->len;
+    }
+    return USB_DWC_HAL_CHAN_EVENT_NONE;
+}
+
+static void bd_activate(pipe_t *pipe, void *xfer_desc_list, int desc_list_len, int start_idx)
+{
+    bdma_t *bd = &pipe->bdma;
+    usb_dwc_hal_chan_t *chan_obj = pipe->chan_obj;
+    assert(!chan_obj->flags.active);
+    bd->list = xfer_desc_list;
+    bd->buffer = pipe->buffers[pipe->multi_buffer_control.rd_idx];
+    bd->len = desc_list_len;
+    bd->idx = start_idx;
+    bd->done = 0;
+    bd->errors = 0;
+    bd->nyets = 0;
+    bd->quick_naks = BD_QUICK_NAKS;
+    bd->csplit = 0;
+    bd->ping = 0;
+    bd->halt_req = 0;
+    bd->at_set = 0;
+    chan_obj->flags.active = 1;
+    usb_dwc_ll_hctsiz_set_dopng(chan_obj->regs, false);
+    switch (pipe->ep_char.type) {
+    case USB_DWC_XFER_TYPE_ISOCHRONOUS: {
+        int interval = pipe->ep_char.periodic.interval;
+        bd->interval = (interval > XFER_LIST_LEN_ISOC) ? XFER_LIST_LEN_ISOC : (interval < 1 ? 1 : interval);
+        // The last filled QTD, found by walking the schedule from the first
+        int idx = start_idx;
+        bd->hoc_idx = start_idx;
+        for (int i = 0; i < XFER_LIST_LEN_ISOC; i++) {
+            usb_dwc_ll_dma_qtd_t *qtd = &((usb_dwc_ll_dma_qtd_t *)xfer_desc_list)[idx];
+            if (!(qtd->buffer_status_val & BD_QTD_ACTIVE)) {
+                break;
+            }
+            bd->hoc_idx = idx;
+            if (qtd->buffer_status_val & BD_QTD_IOC) {
+                break;
+            }
+            idx = (idx + bd->interval) % XFER_LIST_LEN_ISOC;
+        }
+        // A buffer that follows on from the last one starts in the very next (micro)frame: waiting for the SOF
+        // interrupt would miss it
+        if (pipe->tt_hub_addr == 0
+                && (((uint32_t)start_idx - bd_frnum(pipe->port) - 1) & (XFER_LIST_LEN_ISOC - 1)) == 0) {
+            bd_arm_next(pipe);
+        } else {
+            bd_wait(pipe);
+        }
+        break;
+    }
+    case USB_DWC_XFER_TYPE_INTR:
+        bd_wait(pipe);
+        break;
+    default:
+        bd_arm(pipe, false);
+        break;
+    }
+}
+
+static bool bd_request_halt(pipe_t *pipe)
+{
+    bdma_t *bd = &pipe->bdma;
+    usb_dwc_hal_chan_t *chan_obj = pipe->chan_obj;
+    if (!chan_obj->flags.active) {
+        return true;
+    }
+    if (bd->state == BD_STATE_RUN) {
+        // The channel halted interrupt reports the halt
+        bd->halt_req = 1;
+        if (pipe->tt_hub_addr != 0 && bd->csplit) {
+            return false;   // A complete split: let it collect the translator's result
+        }
+        usb_dwc_ll_hcchar_disable_chan(chan_obj->regs);
+        return false;
+    }
+    // Waiting for its (micro)frame: nothing is on the bus. The next SOF interrupt reports the halt.
+    bd->halt_req = 1;
+    return false;
+}
+
+/**
+ * @brief The pipe is being marked halted without a halt request (its port is gone): forget its schedule
+ */
+static void bd_mark_halted(pipe_t *pipe)
+{
+    if (pipe->bdma.state != BD_STATE_IDLE || pipe->chan_obj->flags.active) {
+        bd_end(pipe, USB_DWC_HAL_CHAN_EVENT_NONE, pipe->bdma.idx);
+    }
+}
+
+/**
+ * @brief A channel interrupt in Buffer DMA mode: only the channel halted interrupt is unmasked, and HCINT says why
+ */
+static usb_dwc_hal_chan_event_t bd_decode_intr(pipe_t *pipe)
+{
+    bdma_t *bd = &pipe->bdma;
+    volatile usb_dwc_host_chan_regs_t *regs = pipe->chan_obj->regs;
+    uint32_t hcint = usb_dwc_ll_hcint_read_and_clear_intrs(regs);
+    if (!(hcint & USB_DWC_LL_INTR_CHAN_CHHLTD) || bd->state != BD_STATE_RUN) {
+        return USB_DWC_HAL_CHAN_EVENT_NONE;
+    }
+    bd->state = BD_STATE_IDLE;
+    if (bd->halt_req && (pipe->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS
+                         || (hcint & (USB_DWC_LL_INTR_CHAN_STALL | USB_DWC_LL_INTR_CHAN_BBLEER | USB_DWC_LL_INTR_CHAN_AHBERR)))) {
+        bd->halt_req = 0;
+        return bd_end(pipe, USB_DWC_HAL_CHAN_EVENT_HALT_REQ, bd->idx);
+    }
+    const bool is_in = bd_is_in(pipe);
+    const bool periodic = bd_is_periodic(pipe);
+    const bool split = pipe->tt_hub_addr != 0;
+    const uint32_t mps = pipe->ep_char.mps;
+    const uint32_t hctsiz = regs->hctsiz_reg.val;
+    const uint32_t left_bytes = hctsiz & BD_HCTSIZ_XFERSIZE_MASK;
+    const uint32_t left_pkts = (hctsiz >> BD_HCTSIZ_PKTCNT_SHIFT) & BD_HCTSIZ_PKTCNT_MASK;
+    uint32_t moved;
+    if (is_in) {
+        moved = bd->run_len - left_bytes;
+    } else {
+        moved = (bd->run_pkts - left_pkts) * mps;
+        if (moved > bd->run_len) {
+            moved = bd->run_len;
+        }
+    }
+
+    if (hcint & USB_DWC_LL_INTR_CHAN_STALL) {
+        return bd_error(pipe, USB_DWC_HAL_CHAN_ERROR_STALL);
+    }
+    if (hcint & USB_DWC_LL_INTR_CHAN_BBLEER) {
+        return bd_error(pipe, USB_DWC_HAL_CHAN_ERROR_PKT_BBL);
+    }
+    if (hcint & USB_DWC_LL_INTR_CHAN_AHBERR) {
+        return bd_error(pipe, USB_DWC_HAL_CHAN_ERROR_XCS_XACT);
+    }
+
+    if (split && pipe->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS) {
+        return bd_isoc_split(pipe, hcint, moved);
+    }
+    if (pipe->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS) {
+        // One try per (micro)frame: a failed packet is reported in its QTD, not retried
+        usb_dwc_ll_dma_qtd_t *qtd = bd_qtd(pipe);
+        bool ok = hcint & USB_DWC_LL_INTR_CHAN_XFERCOMPL;
+        uint32_t size = qtd->buffer_status_val & BD_QTD_SIZE_MASK;
+        bd_qtd_writeback(pipe, qtd, ok ? size - moved : size, ok ? USB_DWC_LL_QTD_STATUS_SUCCESS : USB_DWC_LL_QTD_STATUS_PKTERR);
+        usb_dwc_hal_chan_event_t event = bd_isoc_next(pipe);
+        if (event == USB_DWC_HAL_CHAN_EVENT_NONE && !split) {
+            event = bd_isoc_slot(pipe, (bd_frnum(pipe->port) + 1) & 0x3FFF);
+        }
+        return event;
+    }
+
+    if (hcint & (USB_DWC_LL_INTR_CHAN_XACTERR | USB_DWC_LL_INTR_CHAN_DATATGLERR | USB_DWC_LL_INTR_CHAN_FRMOVRUN)) {
+        if ((hcint & USB_DWC_LL_INTR_CHAN_XACTERR) && ++bd->errors >= BD_MAX_ERRORS) {
+            return bd_error(pipe, USB_DWC_HAL_CHAN_ERROR_XCS_XACT);
+        }
+        if (!split) {
+            bd->done += moved;
+        }
+        if (split && bd->csplit && !periodic && (hcint & USB_DWC_LL_INTR_CHAN_XACTERR)) {
+            // A bulk or control translator keeps its result until a complete split collects it: ask again
+            return bd_go_on(pipe, true);
+        }
+        // Otherwise a split starts the packet over with a start split
+        bd->csplit = 0;
+        bd->nyets = 0;
+        return bd_go_on(pipe, !periodic);
+    }
+
+    if (split) {
+        if (!bd->csplit) {
+            if (hcint & USB_DWC_LL_INTR_CHAN_ACK) {
+                // The translator took the start split: ask for the result
+                bd->csplit = 1;
+                bd->errors = 0;
+                return bd_go_on(pipe, true);
+            }
+            // NAK (or NYET): the translator's buffer is busy. Try again in the next frame (bd_sof() says when).
+            return bd_go_on(pipe, false);
+        }
+        if (hcint & USB_DWC_LL_INTR_CHAN_NYET) {
+            // Not yet: the full-speed transaction is still on its way
+            if (bd->nyets < UINT8_MAX) {
+                bd->nyets++;
+            }
+            if (periodic && bd->nyets > BD_MAX_CSPLIT_NYETS) {
+                bd->csplit = 0;
+                bd->nyets = 0;
+                return bd_go_on(pipe, false);
+            }
+            // Ask again in the next microframe (a periodic channel is started for it now; a bulk or control one
+            // waits for its start of frame interrupt). Asking at once would only be answered NYET again.
+            return bd_go_on(pipe, periodic);
+        }
+        if ((hcint & USB_DWC_LL_INTR_CHAN_NAK) && !(hcint & USB_DWC_LL_INTR_CHAN_XFERCOMPL)) {
+            // The device NAKed: start over in the next frame (bd_sof() says when), or the next interval for a
+            // periodic endpoint. A bulk or control complete split answered NYET first waited for a start of
+            // microframe, so the try that just ended began a microframe ago: while quick retries are left, the start
+            // split goes again now. Waiting for another microframe would make each retry cost two.
+            const bool waited = bd->nyets > 0;
+            bd->csplit = 0;
+            bd->nyets = 0;
+            if (!periodic && waited && bd->quick_naks) {
+                bd->quick_naks--;
+                return bd_go_on(pipe, true);
+            }
+            return bd_go_on(pipe, false);
+        }
+        if (hcint & (USB_DWC_LL_INTR_CHAN_XFERCOMPL | USB_DWC_LL_INTR_CHAN_ACK)) {
+            bd->csplit = 0;
+            bd->nyets = 0;
+            bd->errors = 0;
+            bd->quick_naks = BD_QUICK_NAKS;
+            bd->done += is_in ? moved : bd->run_len;
+            bool short_in = is_in && moved < mps;
+            uint32_t size = bd_qtd(pipe)->buffer_status_val & BD_QTD_SIZE_MASK;
+            if (!short_in && bd->done < size) {
+                return bd_go_on(pipe, !periodic);  // Next packet of this QTD
+            }
+            return bd_qtd_done(pipe, short_in);
+        }
+        bd->csplit = 0;
+        return bd_go_on(pipe, false);
+    }
+
+    if (hcint & USB_DWC_LL_INTR_CHAN_XFERCOMPL) {
+        bd->errors = 0;
+        bd->done += moved;
+        bool short_in = is_in && moved < bd->run_len;
+        uint32_t size = bd_qtd(pipe)->buffer_status_val & BD_QTD_SIZE_MASK;
+        if (!short_in && bd->done < size) {
+            return bd_go_on(pipe, !periodic);  // More than one run's worth of packets
+        }
+        return bd_qtd_done(pipe, short_in);
+    }
+    // Halted part way: NAK on a periodic IN (no data this interval), NYET on a high-speed OUT (go on with PING), or
+    // a halt request
+    bd->done += moved;
+    if ((hcint & USB_DWC_LL_INTR_CHAN_NYET) && !is_in) {
+        bd->ping = 1;
+    }
+    return bd_go_on(pipe, !periodic);
+}
+#endif // HCD_BUFFER_DMA
+
+// ------------------ Channel operations -------------------
+
+static inline void _chan_activate(pipe_t *pipe, void *xfer_desc_list, int desc_list_len, int start_idx)
+{
+#if HCD_BUFFER_DMA
+    if (pipe->port->bdma) {
+        bd_activate(pipe, xfer_desc_list, desc_list_len, start_idx);
+        return;
+    }
+#endif
+    usb_dwc_hal_chan_activate(pipe->chan_obj, xfer_desc_list, desc_list_len, start_idx);
+}
+
+static inline bool _chan_request_halt(pipe_t *pipe)
+{
+#if HCD_BUFFER_DMA
+    if (pipe->port->bdma) {
+        return bd_request_halt(pipe);
+    }
+#endif
+    return usb_dwc_hal_chan_request_halt(pipe->chan_obj);
+}
+
+static inline void _chan_mark_halted(pipe_t *pipe)
+{
+#if HCD_BUFFER_DMA
+    if (pipe->port->bdma) {
+        bd_mark_halted(pipe);
+    }
+#endif
+    usb_dwc_hal_chan_mark_halted(pipe->chan_obj);
+}
+
+static inline int _chan_get_qtd_idx(pipe_t *pipe)
+{
+#if HCD_BUFFER_DMA
+    if (pipe->port->bdma) {
+        return pipe->bdma.stop_idx;
+    }
+#endif
+    return usb_dwc_hal_chan_get_qtd_idx(pipe->chan_obj);
+}
+
 // ----------------- Interrupt Handlers --------------------
 
 /**
@@ -935,7 +1770,15 @@ static hcd_port_event_t _intr_hdlr_hprt(port_t *port, usb_dwc_hal_port_event_t h
         break;
     }
     case USB_DWC_HAL_PORT_EVENT_ENABLED: {
-        usb_dwc_hal_port_enable(port->hal);  // Initialize remaining host port registers
+#if HCD_BUFFER_DMA
+        if (port->bdma) {
+            // Buffer DMA mode: leave Scatter/Gather DMA off. Periodic channels are started from the SOF interrupt.
+            usb_dwc_ll_hcfg_dis_perio_sched(port->hal->dev);
+        } else
+#endif
+        {
+            usb_dwc_hal_port_enable(port->hal);  // Initialize remaining host port registers
+        }
         port->speed = get_usb_port_speed(usb_dwc_hal_port_get_conn_speed(port->hal));
         port->state = HCD_PORT_STATE_ENABLED;
         port->flags.conn_dev_ena = 1;
@@ -997,9 +1840,8 @@ static hcd_port_event_t _intr_hdlr_hprt(port_t *port, usb_dwc_hal_port_event_t h
  * @param[out] yield Set to true if a yield is required as a result of handling the interrupt
  * @return hcd_pipe_event_t The pipe event
  */
-static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_obj, bool *yield)
+static hcd_pipe_event_t _chan_event_hdlr(pipe_t *pipe, usb_dwc_hal_chan_t *chan_obj, usb_dwc_hal_chan_event_t chan_event, bool *yield)
 {
-    usb_dwc_hal_chan_event_t chan_event = usb_dwc_hal_chan_decode_intr(chan_obj);
     hcd_pipe_event_t event = HCD_PIPE_EVENT_NONE;
 
     switch (chan_event) {
@@ -1011,10 +1853,17 @@ static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_o
         pipe->last_event = HCD_PIPE_EVENT_URB_DONE;
         event = pipe->last_event;
         // Mark the buffer as done
-        int stop_idx = usb_dwc_hal_chan_get_qtd_idx(chan_obj);
+        int stop_idx = _chan_get_qtd_idx(pipe);
         _buffer_done(pipe, stop_idx, pipe->last_event, false);
+#if HCD_BUFFER_DMA
+        // In Buffer DMA mode a transfer that completes while a halt is pending also completes the halt (it moved
+        // bytes, which a canceled transfer would drop)
+        const bool halting = pipe->port->bdma && pipe->cs_flags.waiting_halt && pipe->task_waiting_pipe_notif != NULL;
+#else
+        const bool halting = false;
+#endif
         // First check if there is another buffer we can execute. But we only want to execute if there's still a valid device
-        if (_buffer_can_exec(pipe) && pipe->port->flags.conn_dev_ena) {
+        if (!halting && _buffer_can_exec(pipe) && pipe->port->flags.conn_dev_ena) {
             // If the next buffer is filled and ready to execute, execute it
             _buffer_exec(pipe);
         }
@@ -1024,6 +1873,10 @@ static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_o
         if (_buffer_can_fill(pipe) && pipe->port->flags.conn_dev_ena) {
             // Now that we've parsed a buffer, see if another URB can be filled in its place
             _buffer_fill(pipe);
+        }
+        if (halting) {
+            pipe->state = HCD_PIPE_STATE_HALTED;
+            *yield |= _internal_pipe_event_notify(pipe, true);
         }
         break;
     }
@@ -1043,7 +1896,7 @@ static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_o
         event = pipe->last_event;
         pipe->state = HCD_PIPE_STATE_HALTED;
         // Mark the buffer as done with an error
-        int stop_idx = usb_dwc_hal_chan_get_qtd_idx(chan_obj);
+        int stop_idx = _chan_get_qtd_idx(pipe);
         _buffer_done(pipe, stop_idx, pipe->last_event, false);
         // Parse the buffer
         _buffer_parse(pipe);
@@ -1056,7 +1909,7 @@ static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_o
         event = pipe->last_event;
         // Halt request event is triggered when packet is successful completed. But just treat all halted transfers as errors
         pipe->state = HCD_PIPE_STATE_HALTED;
-        int stop_idx = usb_dwc_hal_chan_get_qtd_idx(chan_obj);
+        int stop_idx = _chan_get_qtd_idx(pipe);
         _buffer_done(pipe, stop_idx, HCD_PIPE_EVENT_NONE, true);
         // Parse the buffer
         _buffer_parse(pipe);
@@ -1073,6 +1926,108 @@ static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_o
     }
     return event;
 }
+
+static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_obj, bool *yield)
+{
+    usb_dwc_hal_chan_event_t chan_event;
+#if HCD_BUFFER_DMA
+    if (pipe->port->bdma) {
+        chan_event = bd_decode_intr(pipe);
+    } else
+#endif
+    {
+        chan_event = usb_dwc_hal_chan_decode_intr(chan_obj);
+    }
+    return _chan_event_hdlr(pipe, chan_obj, chan_event, yield);
+}
+
+#if HCD_BUFFER_DMA
+/**
+ * @brief Start of (micro)frame in Buffer DMA mode: start the channels waiting for this (micro)frame
+ */
+static void bd_sof(port_t *port, bool *yield)
+{
+    usb_dwc_hal_context_t *hal = port->hal;
+    const uint32_t next = (bd_frnum(port) + 1) & 0x3FFF;
+    const bool hs = port->speed == USB_SPEED_HIGH;
+    const bool frame_start = !hs || (next & 7) == 0;
+    const uint32_t frame = hs ? (next >> 3) : next;
+    const uint32_t sched = frame_start ? ((uint32_t *)port->frame_list)[frame % FRAME_LIST_LEN] : 0;
+    uint32_t mask = port->bdma_wait_mask;
+    while (mask) {
+        int chan_idx = __builtin_ctz(mask);
+        mask &= mask - 1;
+        uint32_t bit = 1U << chan_idx;
+        usb_dwc_hal_chan_t *chan_obj = hal->channels.hdls[chan_idx];
+        pipe_t *pipe = (chan_obj != NULL) ? (pipe_t *)usb_dwc_hal_chan_get_context(chan_obj) : NULL;
+        if (!(port->bdma_wait_mask & bit)) {
+            continue;   // Started or ended while a callback ran
+        }
+        if (pipe == NULL || pipe->bdma.state != BD_STATE_WAIT || !chan_obj->flags.active) {
+            port->bdma_wait_mask &= ~bit;
+            continue;
+        }
+        usb_dwc_hal_chan_event_t chan_event = USB_DWC_HAL_CHAN_EVENT_NONE;
+        if (pipe->bdma.halt_req && !(pipe->tt_hub_addr != 0 && pipe->bdma.csplit
+                                     && pipe->ep_char.type != USB_DWC_XFER_TYPE_ISOCHRONOUS)) {
+            // (A bulk or control complete split waiting for its microframe collects its result first)
+            chan_event = bd_halt_point(pipe);
+        } else if (!port->flags.conn_dev_ena) {
+            continue;
+        } else {
+            switch (pipe->ep_char.type) {
+            case USB_DWC_XFER_TYPE_ISOCHRONOUS:
+                if (pipe->tt_hub_addr == 0) {
+                    chan_event = bd_isoc_slot(pipe, next);
+                } else if (pipe->bdma.at_set) {
+                    // A complete split waiting for its microframe. One whose frame went by is given up.
+                    uint32_t ahead = ((uint32_t)pipe->bdma.at - next) & 0x3FFF;
+                    if (ahead == 0) {
+                        bd_arm_uf(pipe, next);
+                    } else if (ahead > 8) {
+                        bd_qtd_writeback(pipe, bd_qtd(pipe), bd_qtd(pipe)->buffer_status_val & BD_QTD_SIZE_MASK,
+                                         USB_DWC_LL_QTD_STATUS_PKTERR);
+                        chan_event = bd_isoc_next(pipe);
+                    }
+                } else if ((next & 7) == pipe->tt_ss
+                           && (((uint32_t *)port->frame_list)[frame % FRAME_LIST_LEN] & bit)) {
+                    bd_arm_uf(pipe, next);   // The start split, in the microframe the pipe was given
+                }
+                break;
+            case USB_DWC_XFER_TYPE_INTR:
+                if (sched & bit) {
+                    bd_arm(pipe, next & 1);
+                }
+                break;
+            default:
+                // Retries of control and bulk transactions: one per (micro)frame. A split one waits for the next
+                // frame, unless it is a complete split answered NYET, or data moved a few retries ago: a device that
+                // NAKs between packets, as one whose firmware arms its endpoint a packet at a time does, is then
+                // asked again a microframe later rather than a millisecond, and an idle endpoint still costs a
+                // retry per frame.
+                if (frame_start || pipe->tt_hub_addr == 0 || pipe->bdma.csplit) {
+                    bd_arm(pipe, false);
+                } else if (pipe->bdma.quick_naks) {
+                    pipe->bdma.quick_naks--;
+                    bd_arm(pipe, false);
+                }
+                break;
+            }
+        }
+        if (chan_event != USB_DWC_HAL_CHAN_EVENT_NONE) {
+            hcd_pipe_event_t event = _chan_event_hdlr(pipe, chan_obj, chan_event, yield);
+            if (event != HCD_PIPE_EVENT_NONE && pipe->callback != NULL) {
+                HCD_EXIT_CRITICAL_ISR();
+                *yield |= pipe->callback((hcd_pipe_handle_t)pipe, event, pipe->callback_arg, true);
+                HCD_ENTER_CRITICAL_ISR();
+            }
+        }
+    }
+    if (port->bdma_wait_mask == 0) {
+        usb_dwc_ll_gintmsk_dis_intrs(hal->dev, USB_DWC_LL_INTR_CORE_SOF);
+    }
+}
+#endif // HCD_BUFFER_DMA
 
 /**
  * @brief Main interrupt handler
@@ -1091,6 +2046,13 @@ static void intr_hdlr_main(void *arg)
     bool yield = false;
 
     HCD_ENTER_CRITICAL_ISR();
+#if HCD_BUFFER_DMA
+    bool sof = false;
+    if (port->bdma) {
+        // The HAL clears every core interrupt it reads, the SOF interrupt included, so look first
+        sof = port->hal->dev->gintsts_reg.val & port->hal->dev->gintmsk_reg.val & USB_DWC_LL_INTR_CORE_SOF;
+    }
+#endif
     usb_dwc_hal_port_event_t hal_port_evt = usb_dwc_hal_decode_intr(port->hal);
     if (hal_port_evt == USB_DWC_HAL_PORT_EVENT_CHAN) {
         // Channel event. Cycle through each pending channel
@@ -1119,6 +2081,20 @@ static void intr_hdlr_main(void *arg)
             }
         }
     }
+#if HCD_BUFFER_DMA
+    if (sof) {
+        bd_sof(port, &yield);
+    }
+    if (port->tt_clears_notify) {
+        // Tell the hub driver it has Clear_TT_Buffer requests to send. No port event is pending, so it finds none.
+        port->tt_clears_notify = false;
+        if (port->callback != NULL) {
+            HCD_EXIT_CRITICAL_ISR();
+            yield |= port->callback((hcd_port_handle_t)port, HCD_PORT_EVENT_NONE, port->callback_arg, true);
+            HCD_ENTER_CRITICAL_ISR();
+        }
+    }
+#endif
     HCD_EXIT_CRITICAL_ISR();
 
     if (yield) {
@@ -1254,11 +2230,41 @@ static bool _port_debounce(port_t *port)
     return is_connected;
 }
 
+/**
+ * @brief Program a pipe's channel: its endpoint characteristics, and its split control
+ *
+ * A pipe to a full- or low-speed device behind a high-speed hub sends every transaction as a start split and a
+ * complete split to that hub's transaction translator, named by the hub's address and port in HCSPLT. The register
+ * is written for every pipe, so a channel that served a split pipe before doesn't keep splitting.
+ */
+static void pipe_chan_set_ep_char(port_t *port, pipe_t *pipe)
+{
+    usb_dwc_hal_chan_set_ep_char(port->hal, pipe->chan_obj, &pipe->ep_char);
+    volatile usb_dwc_host_chan_regs_t *regs = pipe->chan_obj->regs;
+    usb_dwc_hcsplt_reg_t hcsplt = {.val = 0};
+    if (pipe->tt_hub_addr) {
+        hcsplt.spltena = 1;
+        hcsplt.hubaddr = pipe->tt_hub_addr;
+        hcsplt.prtaddr = pipe->tt_port_num;
+        hcsplt.xactpos = 3; // All of the payload in one start split
+        if (pipe->tt_ls) {
+            regs->hcchar_reg.lspddev = 1;
+        }
+    }
+    regs->hcsplt_reg.val = hcsplt.val;
+#if HCD_BUFFER_DMA
+    if (port->bdma) {
+        // Buffer DMA mode: every reason the channel stops is read from HCINT once it has halted
+        usb_dwc_ll_hcintmsk_set_intr_mask(regs, USB_DWC_LL_INTR_CHAN_CHHLTD);
+    }
+#endif
+}
+
 static void _port_reset_all_pipes(port_t *port)
 {
     pipe_t *pipe;
     TAILQ_FOREACH(pipe, &port->pipes_idle_tailq, tailq_entry) {
-        usb_dwc_hal_chan_set_ep_char(port->hal, pipe->chan_obj, &pipe->ep_char);
+        pipe_chan_set_ep_char(port, pipe);
     }
     CACHE_SYNC_FRAME_LIST(port->frame_list);
 }
@@ -1430,7 +2436,12 @@ static esp_err_t _port_cmd_reset(port_t *port)
     usb_dwc_hal_set_fifo_config(port->hal, &port->fifo_config);// Apply FIFO settings
 
     usb_dwc_hal_port_set_frame_list(port->hal, port->frame_list, FRAME_LIST_LEN);   // Set periodic frame list
-    usb_dwc_hal_port_periodic_enable(port->hal);    // Enable periodic scheduling
+#if HCD_BUFFER_DMA
+    if (!port->bdma)    // In Buffer DMA mode the driver schedules periodic channels itself
+#endif
+    {
+        usb_dwc_hal_port_periodic_enable(port->hal);    // Enable periodic scheduling
+    }
 
     ret = ESP_OK;
 bailout:
@@ -1642,6 +2653,13 @@ esp_err_t hcd_port_init(int port_number, const hcd_port_config_t *port_config, h
     usb_dwc_hal_init(port_obj->hal, port_number);
 #endif
     hal_inited = true;
+#if HCD_BUFFER_DMA
+    // Split transactions need Buffer DMA mode, which only a high-speed host port needs
+    port_obj->bdma = port_obj->hal->constant_config.hsphy_type != 0 && !port_config->fsls_only;
+    port_obj->bdma_wait_mask = 0;
+    port_obj->tt_clears_num = 0;
+    port_obj->tt_clears_notify = false;
+#endif
     port_obj->hal->channels.hdls = calloc(port_obj->hal->constant_config.chan_num_total, sizeof(usb_dwc_hal_chan_t *));
     if (port_obj->hal->channels.hdls == NULL) {
         err_ret = ESP_ERR_NO_MEM;
@@ -1774,6 +2792,26 @@ esp_err_t hcd_port_get_speed(hcd_port_handle_t port_hdl, usb_speed_t *speed)
     *speed = get_usb_port_speed(usb_dwc_hal_port_get_conn_speed(port->hal));
     HCD_EXIT_CRITICAL();
     return ESP_OK;
+}
+
+bool hcd_port_get_tt_clear(hcd_port_handle_t port_hdl, hcd_tt_clear_t *tt_clear)
+{
+    bool ret = false;
+#if HCD_BUFFER_DMA
+    port_t *port = (port_t *)port_hdl;
+    HCD_ENTER_CRITICAL();
+    if (port->tt_clears_num > 0) {
+        *tt_clear = port->tt_clears[0];
+        port->tt_clears_num--;
+        memmove(&port->tt_clears[0], &port->tt_clears[1], port->tt_clears_num * sizeof(hcd_tt_clear_t));
+        ret = true;
+    }
+    HCD_EXIT_CRITICAL();
+#else
+    (void)port_hdl;
+    (void)tt_clear;
+#endif
+    return ret;
 }
 
 hcd_port_event_t hcd_port_handle_event(hcd_port_handle_t port_hdl)
@@ -2058,15 +3096,16 @@ static esp_err_t _pipe_cmd_halt(pipe_t *pipe)
     }
     // If the pipe's port is invalid, we just mark the pipe as halted without needing to halt the underlying channel
     if (pipe->port->flags.conn_dev_ena // Skip halting the underlying channel if the port is invalid
-            && !usb_dwc_hal_chan_request_halt(pipe->chan_obj)) {   // Check if the channel is already halted
+            && !_chan_request_halt(pipe)) {   // Check if the channel is already halted
         // Channel is not halted, we need to request and wait for a haltWe need to wait for channel to be halted.
         pipe->cs_flags.waiting_halt = 1;
         _internal_pipe_event_wait(pipe);
+        pipe->cs_flags.waiting_halt = 0;
         // State should have been updated in the ISR
         assert(pipe->state == HCD_PIPE_STATE_HALTED);
     } else {
         // We are already halted, just need to update the state
-        usb_dwc_hal_chan_mark_halted(pipe->chan_obj);
+        _chan_mark_halted(pipe);
         pipe->state = HCD_PIPE_STATE_HALTED;
     }
     ret = ESP_OK;
@@ -2169,6 +3208,63 @@ exit:
 
 // ----------------------- Public --------------------------
 
+// The share of a full-speed frame a translator may give periodic transfers: 90% (USB 2.0, 5.6.4 and 11.18)
+#define TT_PERIODIC_NS_PER_FRAME    900000
+#define TT_UFRAME_BYTES             188     // Full-speed bytes a translator is budgeted in one microframe
+
+/**
+ * @brief The full- or low-speed bus time of one transaction of a periodic endpoint behind a translator, in ns
+ *
+ * USB 2.0, 5.11.3, with bit stuffing at its worst (7 bits for every 6).
+ */
+static uint32_t tt_periodic_ns(usb_transfer_type_t type, bool ls, bool is_in, uint32_t mps)
+{
+    const uint64_t bits_x1000 = 3167 + (56000ULL * mps) / 6;
+    if (ls) {
+        return (is_in ? 64060 : 64107) + 2 * 667 + (uint32_t)(bits_x1000 * 676670 / 1000000);
+    }
+    uint32_t base = (type == USB_TRANSFER_TYPE_ISOCHRONOUS) ? (is_in ? 7268 : 6265) : 9107;
+    return base + (uint32_t)(bits_x1000 * 83540 / 1000000);
+}
+
+/**
+ * @brief Add a periodic split pipe's full-speed bytes to the microframes they run in: the microframes after its
+ * start split, 188 bytes to each
+ */
+static void tt_uframe_load(uint32_t ss, uint32_t bytes, uint32_t used[8])
+{
+    for (uint32_t f = ss + 1; bytes > 0 && f < 8; f++) {
+        uint32_t part = (bytes > TT_UFRAME_BYTES) ? TT_UFRAME_BYTES : bytes;
+        used[f] += part;
+        bytes -= part;
+    }
+}
+
+/**
+ * @brief The microframe for a periodic split pipe's start split, so that what the translator runs on the full-speed
+ * bus for it doesn't overlap what it runs for the others, and an IN's complete splits all fall in the frame
+ *
+ * @return The microframe, or -1 if there is none
+ */
+static int tt_uframe_place(const uint32_t used[8], uint32_t bytes, bool is_in)
+{
+    const uint32_t n = (bytes + TT_UFRAME_BYTES - 1) / TT_UFRAME_BYTES;
+    const uint32_t last = is_in ? 6 : 7;    // An IN's last complete split comes the microframe after its data
+    for (uint32_t ss = 0; ss + (n ? n : 1) <= last; ss++) {
+        uint32_t trial[8];
+        memcpy(trial, used, sizeof(trial));
+        tt_uframe_load(ss, bytes, trial);
+        bool fits = true;
+        for (int f = 0; f < 8; f++) {
+            fits &= trial[f] <= TT_UFRAME_BYTES;
+        }
+        if (fits) {
+            return (int)ss;
+        }
+    }
+    return -1;
+}
+
 esp_err_t hcd_pipe_alloc(hcd_port_handle_t port_hdl, const hcd_pipe_config_t *pipe_config, hcd_pipe_handle_t *pipe_hdl)
 {
     HCD_CHECK(port_hdl != NULL && pipe_config != NULL && pipe_hdl != NULL, ESP_ERR_INVALID_ARG);
@@ -2229,6 +3325,32 @@ esp_err_t hcd_pipe_alloc(hcd_port_handle_t port_hdl, const hcd_pipe_config_t *pi
     pipe_set_ep_char(pipe_config, type, is_default, pipe_idx, port_speed, &ep_char);
     memcpy(&pipe->ep_char, &ep_char, sizeof(usb_dwc_hal_ep_char_t));
     pipe->state = HCD_PIPE_STATE_ACTIVE;
+    pipe->tt_hub_addr = (port_speed == USB_SPEED_HIGH) ? pipe_config->tt_hub_addr : 0;
+    pipe->tt_port_num = pipe->tt_hub_addr ? pipe_config->tt_port_num : 0;
+    pipe->tt_ls = pipe->tt_hub_addr && pipe_config->dev_speed == USB_SPEED_LOW;
+    const bool tt_periodic = pipe->tt_hub_addr && (type == USB_TRANSFER_TYPE_INTR || type == USB_TRANSFER_TYPE_ISOCHRONOUS);
+    const bool tt_iso_out = pipe->tt_hub_addr && type == USB_TRANSFER_TYPE_ISOCHRONOUS
+                            && !(pipe->ep_char.bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK);
+    if (tt_periodic) {
+        pipe->tt_ns = tt_periodic_ns(type, pipe->tt_ls, pipe->ep_char.bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK,
+                                     pipe->ep_char.mps);
+    }
+#if HCD_BUFFER_DMA
+    if (port->bdma && pipe->tt_hub_addr && type == USB_TRANSFER_TYPE_ISOCHRONOUS
+            && (pipe->ep_char.bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK)) {
+        size_t align = 0;
+        esp_cache_get_alignment(XFER_DESC_LIST_CAPS, &align);
+        if (align < 4) {
+            align = 4;
+        }
+        pipe->split_in_buf_len = ALIGN_UP(pipe->ep_char.mps, align);
+        pipe->split_in_buf = heap_caps_aligned_calloc(align, 1, pipe->split_in_buf_len, XFER_DESC_LIST_CAPS);
+        if (pipe->split_in_buf == NULL) {
+            ret = ESP_ERR_NO_MEM;
+            goto err;
+        }
+    }
+#endif
     pipe->callback = pipe_config->callback;
     pipe->callback_arg = pipe_config->callback_arg;
     pipe->context = pipe_config->context;
@@ -2240,6 +3362,62 @@ esp_err_t hcd_pipe_alloc(hcd_port_handle_t port_hdl, const hcd_pipe_config_t *pi
         ret = ESP_ERR_INVALID_STATE;
         goto err;
     }
+    if (tt_periodic) {
+        // A translator runs every periodic transaction of the devices behind it in each full-speed frame, so what
+        // they take together has to fit in one. (The budget counts each endpoint in every frame, whatever its
+        // interval.) Each isochronous pipe also gets microframes of its own for what the translator runs for it,
+        // 188 bytes to a microframe, and the translator serves one isochronous OUT endpoint.
+        uint32_t used = 0;
+        uint32_t uframes[8] = {0};
+        bool iso_out = false;
+        pipe_t *other;
+        TAILQ_FOREACH(other, &port->pipes_idle_tailq, tailq_entry) {
+            if (other->tt_hub_addr == pipe->tt_hub_addr) {
+                if (other->tt_ns) {
+                    tt_uframe_load(other->tt_ss, other->ep_char.mps, uframes);
+                }
+                used += other->tt_ns;
+                iso_out |= other->tt_ns && other->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS
+                           && !(other->ep_char.bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK);
+            }
+        }
+        TAILQ_FOREACH(other, &port->pipes_active_tailq, tailq_entry) {
+            if (other->tt_hub_addr == pipe->tt_hub_addr) {
+                if (other->tt_ns) {
+                    tt_uframe_load(other->tt_ss, other->ep_char.mps, uframes);
+                }
+                used += other->tt_ns;
+                iso_out |= other->tt_ns && other->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS
+                           && !(other->ep_char.bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK);
+            }
+        }
+        if (used + pipe->tt_ns > TT_PERIODIC_NS_PER_FRAME || (tt_iso_out && iso_out)) {
+            HCD_EXIT_CRITICAL();
+            if (tt_iso_out && iso_out) {
+                ESP_LOGE(HCD_DWC_TAG, "EP 0x%02x: the transaction translator of hub %d already serves an isochronous OUT endpoint",
+                         pipe->ep_char.bEndpointAddress, pipe->tt_hub_addr);
+            } else {
+                ESP_LOGE(HCD_DWC_TAG, "EP 0x%02x needs %"PRIu32" us of each full-speed frame; the transaction translator of hub %d has %"PRIu32" us left",
+                         pipe->ep_char.bEndpointAddress, pipe->tt_ns / 1000, pipe->tt_hub_addr,
+                         (used < TT_PERIODIC_NS_PER_FRAME) ? (TT_PERIODIC_NS_PER_FRAME - used) / 1000 : 0);
+            }
+            ret = ESP_ERR_NOT_SUPPORTED;
+            goto err;
+        }
+        if (type == USB_TRANSFER_TYPE_ISOCHRONOUS) {
+            const bool is_in = pipe->ep_char.bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK;
+            int ss = tt_uframe_place(uframes, pipe->ep_char.mps, is_in);
+            if (ss < 0) {
+                HCD_EXIT_CRITICAL();
+                ESP_LOGE(HCD_DWC_TAG, "EP 0x%02x: no microframes of hub %d's transaction translator are free for its %d-byte packets",
+                         pipe->ep_char.bEndpointAddress, pipe->tt_hub_addr, pipe->ep_char.mps);
+                ret = ESP_ERR_NOT_SUPPORTED;
+                goto err;
+            }
+            pipe->tt_ss = (uint8_t)ss;
+        }
+        // (An interrupt pipe's start split goes in the first microframe)
+    }
     bool chan_allocated = usb_dwc_hal_chan_alloc(port->hal, pipe->chan_obj, (void *) pipe);
     if (!chan_allocated) {
         HCD_EXIT_CRITICAL();
@@ -2248,7 +3426,7 @@ esp_err_t hcd_pipe_alloc(hcd_port_handle_t port_hdl, const hcd_pipe_config_t *pi
         ret = ESP_ERR_NOT_SUPPORTED;
         goto err;
     }
-    usb_dwc_hal_chan_set_ep_char(port->hal, pipe->chan_obj, &pipe->ep_char);
+    pipe_chan_set_ep_char(port, pipe);
     CACHE_SYNC_FRAME_LIST(port->frame_list);
     // Add the pipe to the list of idle pipes in the port object
     TAILQ_INSERT_TAIL(&port->pipes_idle_tailq, pipe, tailq_entry);
@@ -2263,7 +3441,12 @@ err:
         buffer_block_free(buffers[i]);
     }
     free(chan_obj);
-    free(pipe);
+    if (pipe != NULL) {
+#if HCD_BUFFER_DMA
+        heap_caps_free(pipe->split_in_buf);
+#endif
+        free(pipe);
+    }
     return ret;
 }
 
@@ -2306,6 +3489,11 @@ esp_err_t hcd_pipe_free(hcd_pipe_handle_t pipe_hdl)
     // Remove pipe from the list of idle pipes (it must be in the idle list because it should have no queued URBs)
     TAILQ_REMOVE(&pipe->port->pipes_idle_tailq, pipe, tailq_entry);
     pipe->port->num_pipes_idle--;
+#if HCD_BUFFER_DMA
+    if (pipe->port->bdma) {
+        bd_unwait(pipe);
+    }
+#endif
     usb_dwc_hal_chan_free(pipe->port->hal, pipe->chan_obj);
     HCD_EXIT_CRITICAL();
 
@@ -2314,6 +3502,9 @@ esp_err_t hcd_pipe_free(hcd_pipe_handle_t pipe_hdl)
         buffer_block_free(pipe->buffers[i]);
     }
     free(pipe->chan_obj);
+#if HCD_BUFFER_DMA
+    heap_caps_free(pipe->split_in_buf);
+#endif
     free(pipe);
     return ESP_OK;
 }
@@ -2328,7 +3519,7 @@ esp_err_t hcd_pipe_update_mps(hcd_pipe_handle_t pipe_hdl, int mps)
                         ESP_ERR_INVALID_STATE);
     pipe->ep_char.mps = mps;
     // Update the underlying channel's registers
-    usb_dwc_hal_chan_set_ep_char(pipe->port->hal, pipe->chan_obj, &pipe->ep_char);
+    pipe_chan_set_ep_char(pipe->port, pipe);
     HCD_EXIT_CRITICAL();
     return ESP_OK;
 }
@@ -2343,7 +3534,7 @@ esp_err_t hcd_pipe_update_dev_addr(hcd_pipe_handle_t pipe_hdl, uint8_t dev_addr)
                         ESP_ERR_INVALID_STATE);
     pipe->ep_char.dev_addr = dev_addr;
     // Update the underlying channel's registers
-    usb_dwc_hal_chan_set_ep_char(pipe->port->hal, pipe->chan_obj, &pipe->ep_char);
+    pipe_chan_set_ep_char(pipe->port, pipe);
     HCD_EXIT_CRITICAL();
     return ESP_OK;
 }
@@ -2659,7 +3850,7 @@ static void IRAM_ATTR _buffer_exec(pipe_t *pipe)
     // Update buffer and multi buffer flags
     buffer_to_exec->status_flags.executing = 1;
     pipe->multi_buffer_control.buffer_is_executing = 1;
-    usb_dwc_hal_chan_activate(pipe->chan_obj, buffer_to_exec->xfer_desc_list, desc_list_len, start_idx);
+    _chan_activate(pipe, buffer_to_exec->xfer_desc_list, desc_list_len, start_idx);
 }
 
 static void _buffer_exec_cont(pipe_t *pipe)
@@ -2690,7 +3881,7 @@ static void _buffer_exec_cont(pipe_t *pipe)
     // Continue the control transfer
     usb_dwc_hal_chan_set_dir(pipe->chan_obj, next_dir_is_in);
     usb_dwc_hal_chan_set_pid(pipe->chan_obj, next_pid);
-    usb_dwc_hal_chan_activate(pipe->chan_obj, buffer_inflight->xfer_desc_list, XFER_LIST_LEN_CTRL, buffer_inflight->flags.ctrl.cur_stg);
+    _chan_activate(pipe, buffer_inflight->xfer_desc_list, XFER_LIST_LEN_CTRL, buffer_inflight->flags.ctrl.cur_stg);
 }
 
 static inline void _buffer_parse_ctrl(dma_buffer_block_t *buffer)

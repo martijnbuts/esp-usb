@@ -89,6 +89,8 @@ struct device_s {
         hcd_port_handle_t port_hdl;                 /**< HCD port handle */
         usb_device_handle_t parent_dev_hdl;         /**< Device's parent device handle. NULL if device is connected to the root port */
         uint8_t parent_port_num;                           /**< Device's parent port number. 0 if device connected to the root port */
+        uint8_t tt_hub_addr;                        /**< Address of the high-speed hub whose transaction translator serves this device, 0 if none */
+        uint8_t tt_port_num;                        /**< That hub's port the device is behind, 0 if none */
         usb_speed_t speed;                          /**< Device's speed */
         unsigned int uid;                           /**< Device's Unique ID */
         /*
@@ -336,6 +338,8 @@ static esp_err_t endpoint_alloc(device_t *dev_obj, const usb_ep_desc_t *ep_desc,
         .ep_desc = ep_desc,
         .dev_speed = dev_obj->constant.speed,
         .dev_addr = dev_obj->constant.address,
+        .tt_hub_addr = dev_obj->constant.tt_hub_addr,
+        .tt_port_num = dev_obj->constant.tt_port_num,
     };
     ret = hcd_pipe_alloc(dev_obj->constant.port_hdl, &pipe_config, &pipe_hdl);
     if (ret != ESP_OK) {
@@ -385,6 +389,8 @@ static esp_err_t device_alloc(usbh_dev_params_t *params, device_t **dev_obj_ret)
         .ep_desc = NULL,    // No endpoint descriptor means we're allocating a pipe for EP0
         .dev_speed = params->speed,
         .dev_addr = 0,
+        .tt_hub_addr = params->tt_hub_addr,
+        .tt_port_num = params->tt_port_num,
     };
     hcd_pipe_handle_t default_pipe_hdl;
     ret = hcd_pipe_alloc(params->root_port_hdl, &pipe_config, &default_pipe_hdl);
@@ -398,6 +404,8 @@ static esp_err_t device_alloc(usbh_dev_params_t *params, device_t **dev_obj_ret)
     dev_obj->constant.port_hdl = params->root_port_hdl;
     dev_obj->constant.parent_dev_hdl = params->parent_dev_hdl;
     dev_obj->constant.parent_port_num = params->parent_port_num;
+    dev_obj->constant.tt_hub_addr = params->tt_hub_addr;
+    dev_obj->constant.tt_port_num = params->tt_port_num;
     dev_obj->constant.speed = params->speed;
     dev_obj->constant.uid = params->uid;
     // Note: Enumeration related dev_obj->constant fields are initialized later using usbh_dev_set_...() functions
@@ -1397,6 +1405,15 @@ esp_err_t usbh_dev_get_root_port_hdl(usb_device_handle_t dev_hdl, hcd_port_handl
     USBH_CHECK(dev_hdl != NULL && root_port_hdl != NULL, ESP_ERR_INVALID_ARG);
     device_t *dev_obj = (device_t *)dev_hdl;
     *root_port_hdl = dev_obj->constant.port_hdl;
+    return ESP_OK;
+}
+
+esp_err_t usbh_dev_get_tt(usb_device_handle_t dev_hdl, uint8_t *tt_hub_addr, uint8_t *tt_port_num)
+{
+    USBH_CHECK(dev_hdl != NULL && tt_hub_addr != NULL && tt_port_num != NULL, ESP_ERR_INVALID_ARG);
+    device_t *dev_obj = (device_t *)dev_hdl;
+    *tt_hub_addr = dev_obj->constant.tt_hub_addr;
+    *tt_port_num = dev_obj->constant.tt_port_num;
     return ESP_OK;
 }
 

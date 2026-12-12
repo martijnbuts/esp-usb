@@ -243,6 +243,19 @@ menu "USB-OTG"
             accessing external RAM.
         # Todo: IDF-11368 (aligned memory alloc size)
 
+    config USB_HOST_DWC_SPLIT_TRANSACTIONS
+        depends on IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31
+        bool "Full- and low-speed devices behind a high-speed hub (split transactions)"
+        default y
+        help
+            A full- or low-speed device behind a high-speed hub is reached through the hub's transaction
+            translator, using split transactions. The USB-DWC can only issue split transactions in Buffer DMA
+            mode, so with this option the high-speed host port runs in Buffer DMA mode instead of Scatter/Gather
+            DMA mode. The driver then starts each transaction from its interrupt handler, and periodic transfers
+            from the start of frame interrupt, which costs more CPU time than Scatter/Gather DMA.
+
+            When disabled, a full- or low-speed device behind a high-speed hub is refused.
+
     # Hidden or compatibility options
     config USB_OTG_SUPPORTED
         # Invisible config kept for compatibility
