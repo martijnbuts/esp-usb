@@ -378,7 +378,11 @@ static volatile uint32_t s_iso_max[5], s_iso_cplt;
 // TEST ONLY: longest critical section in hcd_urb_enqueue (task context), which holds the interrupt off
 static volatile uint32_t s_enq_crit_max;
 static volatile int s_isr_core = -1;
-#define ISO_T(i, t) do { const uint32_t _d = esp_cpu_get_cycle_count() - (t); if (_d > s_iso_max[i]) s_iso_max[i] = _d; } while (0)
+// TEST ONLY: sums for averages, fill loop alone, isochronous callback, memory location of the filled URB
+// (bit 0 URB, bit 1 data buffer, bit 2 descriptor list in PSRAM; bit 3 none of them in PSRAM seen)
+static volatile uint64_t s_iso_sum[5], s_cb_iso_sum, s_fill_loop_sum;
+static volatile uint32_t s_fill_loop_max, s_fill_n, s_cb_iso_max, s_cb_iso_n, s_iso_mem;
+#define ISO_T(i, t) do { const uint32_t _d = esp_cpu_get_cycle_count() - (t); s_iso_sum[i] += _d; if (_d > s_iso_max[i]) s_iso_max[i] = _d; } while (0)
 static volatile uint32_t s_dbg_ny[16];
 static volatile uint8_t s_fail_log[8][17]; static volatile uint32_t s_fail_log_n;  // TEST ONLY
 static volatile uint32_t s_ok_log_n; static volatile uint8_t s_ok_log[4][17];  // TEST ONLY
@@ -2211,6 +2215,11 @@ static void USB_HOST_ISR_ATTR intr_hdlr_main(void *arg)
                 yield |= pipe->callback((hcd_pipe_handle_t)pipe, event, pipe->callback_arg, true);
                 const uint32_t cb_d = esp_cpu_get_cycle_count() - cb_start;
                 if (cb_d > s_cb_max) s_cb_max = cb_d;
+                if (pipe->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS) {
+                    s_cb_iso_n++;
+                    s_cb_iso_sum += cb_d;
+                    if (cb_d > s_cb_iso_max) s_cb_iso_max = cb_d;
+                }
                 HCD_ENTER_CRITICAL_ISR();
             }
             // Check for more channels with pending interrupts. Returns NULL if there are no more
@@ -3905,6 +3914,7 @@ static inline void IRAM_ATTR _buffer_fill_isoc(dma_buffer_block_t *buffer, usb_t
     assert(total_num_desc <= XFER_LIST_LEN_ISOC - XFER_LIST_ISOC_MARGIN); // Some space in the qTD list is reserved for timing margin
     int desc_idx = start_idx;
     int bytes_filled = 0;
+    const uint32_t loop_t = esp_cpu_get_cycle_count();  // TEST ONLY
     // Zeroize the whole QTD, so we can focus only on the active descriptors
     memset(buffer->xfer_desc_list, 0, XFER_LIST_LEN_ISOC * sizeof(usb_dwc_ll_dma_qtd_t));
     for (int pkt_idx = 0; pkt_idx < transfer->num_isoc_packets; pkt_idx++) {
@@ -3918,6 +3928,14 @@ static inline void IRAM_ATTR _buffer_fill_isoc(dma_buffer_block_t *buffer, usb_t
         bytes_filled += xfer_len;
         desc_idx += interval;
         desc_idx %= XFER_LIST_LEN_ISOC;
+    }
+    {   // TEST ONLY
+        const uint32_t d = esp_cpu_get_cycle_count() - loop_t;
+        s_fill_loop_sum += d;
+        s_fill_n++;
+        if (d > s_fill_loop_max) s_fill_loop_max = d;
+        s_iso_mem |= (esp_ptr_external_ram(transfer) ? 1 : 0) | (esp_ptr_external_ram(transfer->data_buffer) ? 2 : 0) |
+                     (esp_ptr_external_ram(buffer->xfer_desc_list) ? 4 : 0) | 8;
     }
     // Update buffer members and flags
     buffer->flags.isoc.num_qtds = total_num_desc;
@@ -4548,6 +4566,18 @@ void hcd_bdma_debug_counters(void)
     s_cb_max = 0;
     ESP_LOGE("HCDCNT", "isoc max us: decode %"PRIu32" done %"PRIu32" exec %"PRIu32" parse %"PRIu32" fill %"PRIu32" | completions %"PRIu32,
              s_iso_max[0] / mhz, s_iso_max[1] / mhz, s_iso_max[2] / mhz, s_iso_max[3] / mhz, s_iso_max[4] / mhz, s_iso_cplt);
+    {
+        const uint32_t n = s_iso_cplt ? s_iso_cplt : 1;
+        ESP_LOGE("HCDCNT", "isoc avg us x10: decode %"PRIu32" done %"PRIu32" exec %"PRIu32" parse %"PRIu32" fill %"PRIu32" | fill loop avg x10 %"PRIu32" max %"PRIu32" us n %"PRIu32" | iso callback avg x10 %"PRIu32" max %"PRIu32" us n %"PRIu32" | psram mask 0x%"PRIx32,
+                 (uint32_t)(s_iso_sum[0] * 10 / n / mhz), (uint32_t)(s_iso_sum[1] * 10 / n / mhz), (uint32_t)(s_iso_sum[2] * 10 / n / mhz),
+                 (uint32_t)(s_iso_sum[3] * 10 / n / mhz), (uint32_t)(s_iso_sum[4] * 10 / n / mhz),
+                 s_fill_n ? (uint32_t)(s_fill_loop_sum * 10 / s_fill_n / mhz) : 0, s_fill_loop_max / mhz, s_fill_n,
+                 s_cb_iso_n ? (uint32_t)(s_cb_iso_sum * 10 / s_cb_iso_n / mhz) : 0, s_cb_iso_max / mhz, s_cb_iso_n, s_iso_mem);
+        for (int i = 0; i < 5; i++) {
+            s_iso_sum[i] = 0;
+        }
+        s_fill_loop_sum = 0; s_fill_loop_max = 0; s_fill_n = 0; s_cb_iso_sum = 0; s_cb_iso_max = 0; s_cb_iso_n = 0;
+    }
     ESP_LOGE("HCDCNT", "enqueue critical section max %"PRIu32" us, interrupt on core %d", s_enq_crit_max / mhz, s_isr_core);
     s_enq_crit_max = 0;
     for (int i = 0; i < 5; i++) {
