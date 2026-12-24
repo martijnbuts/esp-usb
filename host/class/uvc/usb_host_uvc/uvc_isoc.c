@@ -17,6 +17,38 @@
 
 static const char *TAG = "uvc-isoc";
 
+// TEST ONLY: packets that differ from the one before: length, header length, header info, status, first data bytes
+uint16_t uvc_dbg_log[400][4];
+volatile int uvc_dbg_count = 400;
+uint8_t uvc_dbg_header[64];
+volatile int uvc_dbg_header_len = 0;
+static uint32_t uvc_dbg_last = 0;
+static uint16_t uvc_dbg_same = 0;
+static void uvc_dbg_packet(const uint8_t *payload, int len, int status)
+{
+    if (len > 12 && payload[0] > 12 && uvc_dbg_header_len == 0) {
+        int n = payload[0] < 64 ? payload[0] : 64;
+        memcpy(uvc_dbg_header, payload, n);
+        uvc_dbg_header_len = n;
+    }
+    const uint8_t hlen = len >= 2 ? payload[0] : 0, info = len >= 2 ? payload[1] : 0;
+    const uint32_t key = ((uint32_t)len << 16) | (hlen << 8) | info | ((uint32_t)status << 29);
+    if (key == uvc_dbg_last) {
+        uvc_dbg_same++;
+        return;
+    }
+    const int i = uvc_dbg_count;
+    if (i < 400) {
+        uvc_dbg_log[i][0] = len;
+        uvc_dbg_log[i][1] = (hlen << 8) | info;
+        uvc_dbg_log[i][2] = status;
+        uvc_dbg_log[i][3] = uvc_dbg_same; // repeats of the entry before
+        uvc_dbg_count = i + 1;
+    }
+    uvc_dbg_same = 0;
+    uvc_dbg_last = key;
+}
+
 /**
  * @brief Callback function for handling Isochronous USB transfers from a UVC camera.
  *
@@ -57,6 +89,8 @@ void isoc_transfer_callback(usb_transfer_t *transfer)
     const uint8_t *payload = transfer->data_buffer;
     for (int i = 0; i < transfer->num_isoc_packets; i++) {
         usb_isoc_packet_desc_t *isoc_desc = &transfer->isoc_packet_desc[i];
+
+        uvc_dbg_packet(payload, isoc_desc->actual_num_bytes, isoc_desc->status);
 
         // Check USB status
         switch (isoc_desc->status) {
