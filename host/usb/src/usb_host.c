@@ -1234,6 +1234,7 @@ static void handle_pending_client_events(client_t *client_obj)
         BaseType_t queue_ret = xQueueReceive(client_obj->constant.event_msg_queue, &event_msg, 0);
         assert(queue_ret == pdTRUE);
         (void)queue_ret;
+        ESP_LOGE(USB_HOST_TAG, "DIAG event %d, pending list empty %d", event_msg.event, TAILQ_EMPTY(&client_obj->dynamic.pending_ep_tailq));
         client_obj->constant.event_callback(&event_msg, client_obj->constant.callback_arg);
     }
 }
@@ -1961,16 +1962,20 @@ static esp_err_t interface_release(client_t *client_obj, usb_device_handle_t dev
     // Todo: Check that each EP is halted before allowing them to be freed (IDF-7273)
     HOST_ENTER_CRITICAL();
     bool can_free = true;
+    int diag_inflight = 0, diag_pending = 0;
     for (int i = 0; i < intf_obj->constant.intf_desc->bNumEndpoints; i++) {
         ep_wrapper_t *ep_wrap = intf_obj->constant.endpoints[i];
         // Endpoint must not be on the pending list and must not have in-flight URBs
         if (ep_wrap->dynamic.num_urb_inflight != 0 || ep_wrap->dynamic.flags.pending) {
             can_free = false;
+            diag_inflight = ep_wrap->dynamic.num_urb_inflight;
+            diag_pending = ep_wrap->dynamic.flags.pending;
             break;
         }
     }
     if (!can_free) {
         HOST_EXIT_CRITICAL();
+        ESP_LOGE(USB_HOST_TAG, "DIAG release refused: inflight %d pending %d", diag_inflight, diag_pending);
         ret = ESP_ERR_INVALID_STATE;
         goto exit;
     }
